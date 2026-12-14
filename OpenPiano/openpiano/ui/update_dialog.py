@@ -6,18 +6,21 @@ import re
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from .modal_utils import RestoreCursorOnHide
+from .modal_utils import message_box_stylesheet
 
 from ..core.config import APP_VERSION
+from ..core.theme import get_theme
 from ..update_handoff import PRODUCT, acknowledge_completion, pending_completion
 from .styled_controls import SquareCheckBoxStyle
 
-_DARK = dict(bg="#141416", track="#0A0A0B", border="#2A2A2D", text="#F4F4F5", muted="#B7B7BC", accent="#D20F39", success="#22C55E", disabled="#202024", disabled_text="#8C8C93")
-_LIGHT = dict(bg="#FAFAFB", track="#ECEDEF", border="#D1D3D8", text="#1B1F2A", muted="#4B5161", accent="#C51E3A", success="#1E9A4B", disabled="#E6E8ED", disabled_text="#7A8090")
-
-
-class UpdateDialog(RestoreCursorOnHide, QDialog):
+class UpdateDialog(QDialog):
     canceled = Signal()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        restore = getattr(self.parentWidget(), "_restore_focus_after_modal", None)
+        if callable(restore):
+            restore()
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -97,7 +100,7 @@ class UpdateDialog(RestoreCursorOnHide, QDialog):
         getter = getattr(parent, "current_theme_mode", None)
         if callable(getter):
             mode = getter()
-        palette = _LIGHT if mode == "light" else _DARK
+        theme = get_theme(mode)
         percent = getattr(parent, "ui_scale_percent", getattr(parent, "_ui_scale_percent", 100))
         scale = max(.75, min(2., float(getattr(parent, "_ui_scale", float(percent) / 100))))
         self._scale = scale
@@ -108,28 +111,22 @@ class UpdateDialog(RestoreCursorOnHide, QDialog):
         self.buttons.setSpacing(round(8 * scale))
         self.setMinimumWidth(round(420 * scale))
         self.available_notes.setMinimumHeight(round(80 * scale))
-        self.setStyleSheet(f"""
-QDialog {{ background: {palette['bg']}; color: {palette['text']}; }}
-QLabel {{ background: transparent; color: {palette['text']}; font: 600 {8 * scale:.1f}pt 'Segoe UI'; }}
-QLabel#title {{ font: 700 {9 * scale:.1f}pt 'Segoe UI'; }}
-QLabel#detail {{ color: {palette['muted']}; }}
-QCheckBox {{ background: transparent; color: {palette['text']}; font: 600 {9 * scale:.1f}pt 'Segoe UI'; }}
-QPushButton {{ background: {palette['bg']}; color: {palette['text']}; border: 1px solid {palette['border']}; border-radius: {round(6 * scale)}px; padding: {round(5 * scale)}px {round(10 * scale)}px; font: 600 {9.5 * scale:.1f}pt 'Segoe UI'; min-height: {round(24 * scale)}px; }}
-QPushButton:focus {{ border-color: {palette['accent']}; }}
-QPushButton:hover {{ background: {palette['accent']}; color: {palette['text']}; }}
-QPushButton:disabled {{ background: {palette['disabled']}; color: {palette['disabled_text']}; }}
-QPushButton#manualDownloadLink {{ background: transparent; color: {palette['text']}; border: 1px solid transparent; border-radius: 0; padding: {round(2 * scale)}px; font: 600 {8 * scale:.1f}pt 'Segoe UI'; text-decoration: underline; }}
-QPushButton#manualDownloadLink:hover, QPushButton#manualDownloadLink:focus {{ color: {palette['accent']}; }}
-QProgressBar {{ background: {palette['track']}; color: {palette['text']}; border: 1px solid {palette['border']}; border-radius: {round(6 * scale)}px; min-height: {round(18 * scale)}px; text-align: center; }}
-QProgressBar::chunk {{ background: {palette['success']}; border-radius: {round(5 * scale)}px; }}
+        success = "#1E9A4B" if mode == "light" else "#22C55E"
+        self.setStyleSheet(message_box_stylesheet(theme, scale) + f"""
+QLabel#title {{ font: 700 {round(12 * scale)}pt 'Segoe UI'; }}
+QLabel#detail {{ color: {theme.text_secondary}; }}
+QPushButton#manualDownloadLink {{ background: transparent; color: {theme.text_primary}; border: 1px solid transparent; padding: {round(2 * scale)}px; text-decoration: underline; }}
+QPushButton#manualDownloadLink:hover, QPushButton#manualDownloadLink:focus {{ color: {theme.accent}; }}
+QProgressBar {{ background: {theme.app_bg}; color: {theme.text_primary}; border: 1px solid {theme.border}; border-radius: {round(6 * scale)}px; min-height: {round(18 * scale)}px; text-align: center; }}
+QProgressBar::chunk {{ background: {success}; border-radius: {round(5 * scale)}px; }}
 """)
         style = getattr(self, "_checkbox_style", None)
         if style is None:
-            style = SquareCheckBoxStyle(border_color=palette['border'], fill_color=palette['accent'], check_color=palette['text'])
+            style = SquareCheckBoxStyle(border_color=theme.border, fill_color=theme.accent, check_color="white")
             style.setParent(self.restart_checkbox)
             self._checkbox_style = style
             self.restart_checkbox.setStyle(style)
-        style.set_colors(border_color=palette['border'], fill_color=palette['accent'], check_color=palette['text'])
+        style.set_colors(border_color=theme.border, fill_color=theme.accent, check_color="white")
         style.set_metrics(size=max(14, round(20 * scale)), radius=max(2, round(4 * scale)))
         self.restart_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         try:

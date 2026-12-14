@@ -4,6 +4,7 @@ import ctypes
 import math
 from array import array
 
+from openpiano.core.audio_errors import AudioOutputError
 from openpiano.core.native_audio import NativePeakLimiter, NativeWasapiDriver, native_audio_library
 
 _FLOAT_POINTER = ctypes.POINTER(ctypes.c_float)
@@ -94,7 +95,7 @@ class SynthOutput:
             health = self.device_output.statistics()
             error = health['error']
             if error:
-                raise RuntimeError(f'Windows audio output failed (0x{error & 0xffffffff:08X}).')
+                raise AudioOutputError('Windows audio output failed', error)
             if health.get('event_timeouts', 0):
                 raise RuntimeError('Windows audio output stopped receiving timely audio-ready events.')
         if isinstance(self.limiter, NativePeakLimiter):

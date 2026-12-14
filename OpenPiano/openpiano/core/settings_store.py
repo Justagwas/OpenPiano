@@ -38,7 +38,7 @@ from openpiano.core.keymap import (
     binding_to_id,
 )
 from openpiano.core.keybind_remap import migrate_legacy_keybinds
-from openpiano.core.normalize import clamp_float, clamp_int
+from openpiano.core.normalize import clamp_int
 from openpiano.core.audio_levels import normalize_volume
 
 SETTINGS_FILE_NAME = "OpenPiano_config.json"
@@ -79,6 +79,11 @@ class AppSettings:
     window_x: int | None = None
     window_y: int | None = None
     custom_keybinds: dict[str, str | None] = field(default_factory=dict)
+    sheet_autosave: bool = False
+    sheet_height: int = 210
+    sheet_delay: int = 3
+    sheet_speed: int = 20
+    sheet_text_size: int = 100
 
 
 def _appdata_settings_dir() -> Path | None:
@@ -134,6 +139,10 @@ def _settings_path(path: Path | None = None) -> Path:
     if path is not None:
         return path
     return _settings_dir() / SETTINGS_FILE_NAME
+
+
+def sheet_draft_path(settings_path: Path | None = None) -> Path:
+    return _settings_path(settings_path).with_suffix(".sheet-draft.txt")
 
 
 def _clamp_mode(value: Any) -> PianoMode:
@@ -244,7 +253,7 @@ def _load_custom_keybinds(payload: dict[str, Any]) -> dict[str, str | None]:
     return bindings
 
 
-def _preserve_legacy_keybind_settings(file_path: Path) -> None:
+def _preserve_previous_settings(file_path: Path) -> None:
     try:
         original = file_path.read_bytes()
     except FileNotFoundError:
@@ -252,20 +261,32 @@ def _preserve_legacy_keybind_settings(file_path: Path) -> None:
     try:
         payload = json.loads(original.decode("utf-8-sig"))
     except (ValueError, UnicodeError):
-        return
-    if not isinstance(payload, dict):
-        return
-    try:
-        version = int(payload.get("keybind_schema_version", 0))
-    except (TypeError, ValueError, OverflowError):
-        version = 0
-    if version >= KEYBIND_SCHEMA_VERSION:
-        return
-    backup = file_path.with_name(f"{file_path.name}.keybinds-v1.bak")
-    try:
-        handle = backup.open("xb")
-    except FileExistsError:
-        return
+        payload = None
+    if isinstance(payload, dict):
+        try:
+            version = int(payload.get("keybind_schema_version", 0))
+        except (TypeError, ValueError, OverflowError):
+            version = 0
+        if version >= KEYBIND_SCHEMA_VERSION:
+            return
+        backup = file_path.with_name(f"{file_path.name}.keybinds-v1.bak")
+        try:
+            handle = backup.open("xb")
+        except FileExistsError:
+            return
+    else:
+        suffix = ".recovery.bak"
+        number = 1
+        while True:
+            backup = file_path.with_name(file_path.name + suffix)
+            try:
+                handle = backup.open("xb")
+                break
+            except FileExistsError:
+                if backup.read_bytes() == original:
+                    return
+                number += 1
+                suffix = f".recovery.{number}.bak"
     try:
         with handle:
             handle.write(original)
@@ -284,7 +305,7 @@ def load_settings(path: Path | None = None) -> AppSettings:
     if not file_path.exists():
         return AppSettings()
     try:
-        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        payload = json.loads(file_path.read_text(encoding="utf-8-sig"))
     except Exception:
         return AppSettings()
     if not isinstance(payload, dict):
@@ -343,6 +364,11 @@ def load_settings(path: Path | None = None) -> AppSettings:
         piano_style=piano_style,
         animation_speed=animation_speed,
         auto_check_updates=auto_check_updates,
+        sheet_autosave=_clamp_bool(payload.get("sheet_autosave"), False),
+        sheet_height=_clamp_int(payload.get("sheet_height"), 210, 96, 4096),
+        sheet_delay=_clamp_int(payload.get("sheet_delay"), 3, 0, 30),
+        sheet_speed=_clamp_int(payload.get("sheet_speed"), 20, 2, 100),
+        sheet_text_size=_clamp_int(payload.get("sheet_text_size"), 100, 70, 200),
         midi_input_device=midi_input_device,
         white_key_color=white_key_color,
         white_key_pressed_color=white_key_pressed_color,
@@ -380,6 +406,11 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> None:
         "piano_style": normalize_piano_style(settings.piano_style),
         "animation_speed": _clamp_animation_speed(settings.animation_speed),
         "auto_check_updates": _clamp_bool(settings.auto_check_updates, True),
+        "sheet_autosave": settings.sheet_autosave,
+        "sheet_height": settings.sheet_height,
+        "sheet_delay": settings.sheet_delay,
+        "sheet_speed": settings.sheet_speed,
+        "sheet_text_size": settings.sheet_text_size,
         "midi_input_device": _clamp_midi_device_name(settings.midi_input_device),
         "white_key_color": _clamp_color(settings.white_key_color),
         "white_key_pressed_color": _clamp_color(settings.white_key_pressed_color),
@@ -396,7 +427,6 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> None:
     temp_path: Path | None = None
     try:
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        _preserve_legacy_keybind_settings(file_path)
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
@@ -409,6 +439,7 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> None:
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
+        _preserve_previous_settings(file_path)
         os.replace(temp_path, file_path)
     except Exception as exc:
         if temp_path is not None:

@@ -222,16 +222,14 @@ class ComboPopupDelegate(QStyledItemDelegate):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         palette = parent.palette() if isinstance(parent, QWidget) else QApplication.palette()
-        self._accent = QColor("#D20F39")
         self._text_color = QColor(palette.color(QPalette.Text))
         self._panel_bg = QColor(palette.color(QPalette.Base))
         hover_candidate = QColor(palette.color(QPalette.AlternateBase))
         self._hover_bg = hover_candidate if hover_candidate.isValid() else QColor(self._panel_bg).darker(108)
-        self._selected_bg = QColor(self._accent)
+        self._selected_bg = QColor("#D20F39")
         self._selected_bg.setAlpha(42)
 
     def set_colors(self, *, accent: str, text: str, panel: str, hover: str) -> None:
-        self._accent = QColor(accent)
         self._text_color = QColor(text)
         self._panel_bg = QColor(panel)
         self._hover_bg = QColor(hover)
@@ -251,30 +249,14 @@ class ComboPopupDelegate(QStyledItemDelegate):
         is_enabled = bool(state & QStyle.StateFlag.State_Enabled)
 
         painter.save()
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setPen(Qt.NoPen)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.fillRect(rect, self._hover_bg if is_hovered and not is_selected else self._panel_bg)
         if is_selected:
-            painter.setBrush(self._selected_bg)
-        elif is_hovered:
-            painter.setBrush(self._hover_bg)
-        else:
-            painter.setBrush(self._panel_bg)
-        painter.drawRect(rect)
+            painter.fillRect(rect, self._selected_bg)
 
-        left_pad = 8
-        if is_selected:
-            marker_width = max(3, int(round(rect.height() * 0.10)))
-            marker_rect = QRect(
-                int(rect.left() + 2),
-                int(rect.top() + 4),
-                marker_width,
-                max(2, int(rect.height() - 8)),
-            )
-            painter.setBrush(self._accent)
-            painter.drawRoundedRect(QRectF(marker_rect), marker_width / 2.0, marker_width / 2.0)
-            left_pad += marker_width + 5
-
-        text_rect = rect.adjusted(left_pad, 0, -6, 0)
+        left_pad = max(2, round(rect.height() * 0.25))
+        right_pad = max(2, round(rect.height() * 0.16))
+        text_rect = rect.adjusted(left_pad, 0, -right_pad, 0)
         text_color = QColor(self._text_color)
         if not is_enabled:
             text_color.setAlpha(145)
@@ -282,14 +264,9 @@ class ComboPopupDelegate(QStyledItemDelegate):
         font = opt.font
         font.setBold(True)
         painter.setFont(font)
-        text = opt.fontMetrics.elidedText(str(opt.text or ""), Qt.TextElideMode.ElideRight, max(1, text_rect.width()))
+        text = painter.fontMetrics().elidedText(str(opt.text or ""), Qt.TextElideMode.ElideRight, max(1, text_rect.width()))
         painter.drawText(text_rect, int(Qt.AlignVCenter | Qt.AlignLeft), text)
         painter.restore()
-
-    def sizeHint(self, option, index):
-        hint = super().sizeHint(option, index)
-        hint.setHeight(max(24, hint.height()))
-        return hint
 
 
 class ChevronComboBox(QComboBox):

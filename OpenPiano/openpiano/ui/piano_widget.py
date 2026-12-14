@@ -102,6 +102,7 @@ class PianoWidget(QWidget):
         self._ui_scale = 1.0
         self._animation_speed: AnimationSpeed = "instant"
         self._piano_style = DEFAULT_PIANO_STYLE
+        self._effects_overlay_height = 0
         self._show_key_labels = True
         self._show_note_labels = True
         self._mapping: dict[int, Binding | None] = {}
@@ -165,7 +166,7 @@ class PianoWidget(QWidget):
     def _top_margin(self) -> int:
         if self._piano_style == "effects":
             dynamic = int(self.height()) - self._white_height() - self._side_margin()
-            return max(0, dynamic)
+            return max(self._effects_overlay_height, dynamic)
         return self._sp(6)
 
     def _side_margin(self) -> int:
@@ -182,6 +183,8 @@ class PianoWidget(QWidget):
         if self._piano_style == "effects":
             width = 0
             height = self._white_height() + self._side_margin()
+        else:
+            height = self._sp(100)
         return QSize(width, height)
 
     def _desired_size(self) -> tuple[int, int]:
@@ -195,6 +198,13 @@ class PianoWidget(QWidget):
 
     def key_top_y(self) -> int:
         return self._top_margin()
+
+    def set_effects_overlay_height(self, height: int) -> None:
+        previous = self._top_margin()
+        self._effects_overlay_height = height
+        if self._top_margin() != previous:
+            self._rebuild_geometry()
+            self.update()
 
     def set_theme(self, theme: ThemePalette) -> None:
         self._base_theme = theme
@@ -500,6 +510,10 @@ class PianoWidget(QWidget):
             total_gaps = gap * max(0, self._white_note_count - 1)
             white_w = max(1.0, (available_width - total_gaps) / max(1, self._white_note_count))
             black_w = max(1.0, white_w * (self._black_width() / max(1, self._white_width())))
+        available_height = max(1.0, self.height() - top - self._side_margin())
+        if available_height < white_h:
+            black_h *= available_height / white_h
+            white_h = available_height
 
         white_x_by_note: dict[int, float] = {}
         x = left

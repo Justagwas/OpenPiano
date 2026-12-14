@@ -1,4 +1,5 @@
-PySide6==6.10.2
-pyfluidsynth==1.3.4
+PySide6_Essentials==6.12.1
+PySide6_Pdf==6.12.1.140
+pyfluidsynth==1.4.0
 mido==1.3.3
 python-rtmidi==1.5.8

@@ -8,9 +8,7 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import uuid
 import time
 from dataclasses import dataclass, field
@@ -249,6 +247,9 @@ class SelfUpdater:
             current_normalized = "0.0.0"
 
         manifest = self._fetch_manifest(stop_event=stop_event)
+        if manifest is None:
+            return UpdateCheckData(False, current_normalized, current_normalized, self._page_url,
+                                   channel=self._default_channel)
         update_available = is_newer_version(manifest.version, current_normalized)
         minimum_supported = normalize_version(manifest.minimum_supported_version) or "1.0.0"
         minimum_tuple = parse_semver(minimum_supported)
@@ -372,7 +373,7 @@ class SelfUpdater:
         root.mkdir(exist_ok=False)
         return root
 
-    def _fetch_manifest(self, *, stop_event: Event | None = None) -> UpdateManifest:
+    def _fetch_manifest(self, *, stop_event: Event | None = None) -> UpdateManifest | None:
         if not _url_allowed(self._manifest_url, allowed_hosts=_MANIFEST_ALLOWED_HOSTS):
             raise RuntimeError("Manifest URL is missing or untrusted.")
         payload, _ = self._request_text(
@@ -384,42 +385,44 @@ class SelfUpdater:
         if not isinstance(data, dict):
             raise RuntimeError("latest.json did not return a JSON object")
 
-        requested_channel = _normalize_channel(data.get("channel"), default=self._default_channel)
-        selected_channel = requested_channel
-        source = data
-        channels_payload = data.get("channels")
-        if isinstance(channels_payload, dict):
-            normalized_channels: dict[str, object] = {}
-            for key, value in channels_payload.items():
-                normalized_channels[_normalize_channel(key, default="stable")] = value
-            channel_candidate = normalized_channels.get(selected_channel)
-            if not isinstance(channel_candidate, dict):
-                selected_channel = "stable"
-                channel_candidate = normalized_channels.get("stable")
-            if isinstance(channel_candidate, dict):
-                source = channel_candidate
+        selected_channel = self._default_channel
+        if "channels" in data:
+            channels = data["channels"]
+            if not isinstance(channels, dict):
+                raise RuntimeError("Manifest channels must be an object.")
+            nodes = {str(key).strip().lower(): value for key, value in channels.items()}
+            if _VALID_UPDATE_CHANNELS.isdisjoint(nodes):
+                raise RuntimeError("Manifest contains no recognized update channels.")
+            if selected_channel not in nodes:
+                selected_channel = "stable" if "stable" in nodes else "nightly"
+            source = nodes[selected_channel]
+            if not isinstance(source, dict) or _normalize_channel(
+                source.get("channel", selected_channel), default=""
+            ) != selected_channel:
+                raise RuntimeError("Invalid manifest entry for the selected channel.")
+        else:
+            source = data
+            selected_channel = _normalize_channel(data.get("channel", "stable"), default="")
+            if not selected_channel:
+                raise RuntimeError("Unknown manifest channel.")
 
         def _pick_value(*keys: str) -> object:
             for key in keys:
                 if key in source and source.get(key) not in (None, ""):
                     return source.get(key)
-            for key in keys:
-                if key in data and data.get(key) not in (None, ""):
-                    return data.get(key)
             return ""
 
         version_candidate = (
             source.get("version")
             or source.get("latest")
             or source.get("app_version")
-            or data.get("version")
-            or data.get("latest")
-            or data.get("app_version")
             or ""
         )
         if not isinstance(version_candidate, str):
             raise RuntimeError("latest.json did not contain a semantic version string")
         version = _normalize_semver(version_candidate)
+        if selected_channel == "nightly" and self._default_channel == "stable":
+            return None
 
         page_url = _sanitize_url(
             _pick_value("url"),
@@ -428,7 +431,9 @@ class SelfUpdater:
         setup_url = _sanitize_url(
             _pick_value("url-update", "url_update", "setup_url"),
             allowed_hosts=_UPDATE_ALLOWED_HOSTS,
-        ) or _sanitize_url(self._default_setup_url, allowed_hosts=_UPDATE_ALLOWED_HOSTS)
+        )
+        if not setup_url and "channels" not in data:
+            setup_url = _sanitize_url(self._default_setup_url, allowed_hosts=_UPDATE_ALLOWED_HOSTS)
         setup_sha256 = _sanitize_sha256(_pick_value("setup-sha256", "setup_sha256"))
         setup_size = _safe_int(_pick_value("setup-size", "setup_size"))
         released = str(_pick_value("released") or "").strip()

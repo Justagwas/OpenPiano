@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -83,14 +84,6 @@ def _read_sidecar(soundfont_path: Path) -> tuple[str | None, int, int]:
     return display_name, bank, preset
 
 
-def _iter_soundfonts(root: Path) -> list[Path]:
-    if not root.exists() or not root.is_dir():
-        return []
-    files = [path for path in root.iterdir() if path.is_file() and path.suffix.lower() in SOUNDFONT_EXTENSIONS]
-    files.sort(key=lambda path: path.name.lower())
-    return files
-
-
 def _build_id(source: InstrumentSource, root: Path, soundfont_path: Path) -> str:
     try:
         rel = soundfont_path.resolve().relative_to(root.resolve())
@@ -148,14 +141,34 @@ def _pinned_soundfont_priority(item: InstrumentInfo) -> tuple[int, int]:
     return 4, 0
 
 
-def discover_instruments() -> list[InstrumentInfo]:
+def discover_instruments(*, unavailable: set[str] | None = None) -> list[InstrumentInfo]:
     ensure_user_fonts_dir()
     seen_paths: set[str] = set()
     instruments: list[InstrumentInfo] = []
 
     for source, root in _source_roots():
-        for soundfont_path in _iter_soundfonts(root):
-            resolved_key = os.path.normcase(str(soundfont_path.resolve()))
+        try:
+            entries = sorted(root.iterdir(), key=lambda path: path.name.lower())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            if unavailable is not None:
+                unavailable.add(source + ":")
+            continue
+        for soundfont_path in entries:
+            if soundfont_path.suffix.lower() not in SOUNDFONT_EXTENSIONS:
+                continue
+            try:
+                if not stat.S_ISREG(soundfont_path.stat().st_mode):
+                    continue
+                resolved = soundfont_path.resolve()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if unavailable is not None:
+                    unavailable.add(_build_id(source, root, soundfont_path))
+                continue
+            resolved_key = os.path.normcase(str(resolved))
             if resolved_key in seen_paths:
                 continue
             seen_paths.add(resolved_key)
@@ -166,7 +179,7 @@ def discover_instruments() -> list[InstrumentInfo]:
                 InstrumentInfo(
                     id=_build_id(source, root, soundfont_path),
                     name=name,
-                    path=soundfont_path.resolve(),
+                    path=resolved,
                     source=source,
                     default_bank=sidecar_bank,
                     default_preset=sidecar_preset,

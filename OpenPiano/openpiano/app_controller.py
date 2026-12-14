@@ -13,8 +13,8 @@ from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from .ui.update_dialog import get_update_dialog, show_update_failure, show_update_notice
-from openpiano.core.audio_errors import AudioOutputError
+from .ui.update_dialog import show_update_failure, show_update_notice
+from openpiano.core.audio_errors import AUDCLNT_E_DEVICE_INVALIDATED, E_NOTFOUND, AudioOutputError
 from openpiano.core.audio_engine import AudioEngineProtocol, FluidSynthAudioEngine, SilentAudioEngine
 from openpiano.core.audio_levels import normalize_volume
 from openpiano.core.preset_families import default_program_selection
@@ -69,20 +69,21 @@ from openpiano.core.midi_input import MidiInputEvent, MidiInputManager
 from openpiano.core.midi_recording import MidiRecorder
 from openpiano.core.piano_pedal import PedalState
 from openpiano.core.object_tree import is_descendant_of
-from openpiano.core.program_selection import normalize_available_programs, normalize_program_selection
+from openpiano.core.program_selection import normalize_available_programs
 from openpiano.core.runtime_paths import icon_path_candidates
 from openpiano.core.settings_store import (
     AppSettings,
     SettingsSaveError,
     load_settings,
     save_settings,
+    sheet_draft_path,
 )
 from openpiano.core.stats_logic import collect_stats_values, trim_kps_events
 from openpiano.core.theme import apply_key_color_overrides, get_theme
 from openpiano.services.midi_routing import MidiRoutingService
 from openpiano.services.keyboard_layout import KeyboardLayoutMonitor
 from openpiano.services.note_lifecycle import NoteLifecycleService
-from openpiano.services.audio_session import AudioSession
+from openpiano.services.audio_session import AudioPreparation, AudioSession
 from openpiano.services.piano_download import PianoDownloadService, d274_download_spec
 from openpiano.services.recording_export import (
     destination_with_selected_suffix,
@@ -98,6 +99,8 @@ from openpiano.services.update_payloads import (
 )
 from openpiano.ui.main_window import MainWindow
 
+
+OUTPUT_RETRY_SECONDS = 15
 
 AudioFactory = Callable[[], AudioEngineProtocol]
 InstrumentProvider = Callable[[], list[InstrumentInfo]]
@@ -135,7 +138,11 @@ class PianoAppController(QObject):
         report_startup = startup_status or (lambda _message: None)
         self._app = app
         self._audio_factory = audio_factory or FluidSynthAudioEngine
-        self._instrument_provider = instrument_provider or discover_instruments
+        self._unavailable_instruments: set[str] = set()
+        self._instrument_provider = instrument_provider or (
+            lambda: discover_instruments(unavailable=self._unavailable_instruments)
+        )
+        self._unavailable_preference: tuple[str, int, int] | None = None
         self._midi_manager_factory = midi_manager_factory or MidiInputManager
         self._recorder_factory = recorder_factory or MidiRecorder
         self._settings_path = settings_path
@@ -236,9 +243,6 @@ class PianoAppController(QObject):
         self._tutorial_active = False
         self._tutorial_steps: list[TutorialStep] = []
         self._tutorial_index = 0
-        self._tutorial_prev_settings_open = False
-        self._tutorial_prev_controls_open = False
-        self._tutorial_prev_stats_visible = self._show_stats
         self._tutorial_prev_mode: PianoMode = self._mode
         self._tutorial_flow = TutorialFlowService()
 
@@ -247,7 +251,10 @@ class PianoAppController(QObject):
         self._audio_startup_error = ""
         self._audio_error_reported = False
         self._audio_failure_count = 0
+        self._output_recovery_attempts = 0
+        self._output_retry_at = 0.0
         self._audio_request = None
+        self._reset_request_serial = None
         self._startup_fallback_attempted = False
         self._update_lock = threading.Lock()
         self._update_stop_event = threading.Event()
@@ -284,7 +291,10 @@ class PianoAppController(QObject):
         self._midi_dropdown_refresh_id = 0
         self._recorder = self._recorder_factory()
         self._recording_save_active = False
-        self._update_take_saved = False
+        self._recording_saved = False
+        self._close_after_recording_save = False
+        self._approved_sheet_revision: int | None = None
+        self._export_close_prompt = None
         self._recording_save_stop_event = threading.Event()
         self._recording_save_thread = None
         self._recording_started_at = 0.0
@@ -321,6 +331,16 @@ class PianoAppController(QObject):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(250)
         self._save_timer.timeout.connect(self._persist_settings_now)
+
+        sheets = self.window.sheets
+        sheets.preferred_height = settings.sheet_height
+        sheets.delay = settings.sheet_delay
+        sheets.speed.setValue(settings.sheet_speed)
+        sheets.size_step.setValue(settings.sheet_text_size)
+        sheets.recover(sheet_draft_path(self._settings_path), settings.sheet_autosave)
+        self.window.sheet_autosave.setChecked(settings.sheet_autosave)
+        sheets.preferencesChanged.connect(self._schedule_persist)
+        self._update_close_approved = False
 
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(STATS_TICK_MS)
@@ -433,7 +453,7 @@ class PianoAppController(QObject):
         self.window.set_stats_visible(self._show_stats)
         self.window.set_settings_visible(self._settings_open)
         self.window.set_controls_visible(self._controls_open)
-        self.window.set_recording_state(active=False, has_take=False)
+        self.window.set_recording_state(active=self._recorder.is_recording, has_take=self._recorder.has_take())
         self.window.set_key_color("white_key", self._white_key_color)
         self.window.set_key_color("white_key_pressed", self._white_key_pressed_color)
         self.window.set_key_color("black_key", self._black_key_color)
@@ -475,36 +495,44 @@ class PianoAppController(QObject):
     def _on_audio_activated(self, result) -> None:
         if self._is_shutdown:
             return
+        if not result.request.retry:
+            self._output_recovery_attempts = 0
+        recovering = result.request.retry and self._output_recovery_attempts > 0
+        if recovering:
+            try:
+                self._audio_failure_count = result.engine.failure_count()
+            except Exception as exc:
+                self._audio_session.acknowledge()
+                self._on_audio_preparation_failed(AudioPreparation(result.request, error=exc))
+                return
         self.audio_engine = result.engine
-        snapshot = getattr(self._midi_manager, 'input_snapshot', None)
-        if callable(snapshot):
-            _, sequence, pedals = snapshot()
-            if not pedals and self._pedal_state.controls_damping:
-                self._reset_midi_input()
-            self._midi_sequence_cutoff = sequence
-            self._midi_pedal_values = pedals
-            if pedals:
-                self._pedal_state.set_midi(max(pedals.values()))
+        if not recovering:
+            self._restore_midi_snapshot()
         self._audio_handoff = False
         try:
             self._apply_desired_volume()
             self._sync_pedal_event('panic')
-            self._instrument_id = result.request.instrument_id
-            self._instrument_bank, self._instrument_preset = self.audio_engine.get_current_program()
-            self._available_programs = normalize_available_programs(self.audio_engine.get_available_programs())
-            self._available_program_names = self._read_available_program_names(self._available_programs)
+            if not recovering:
+                self._instrument_id = result.request.instrument_id
+                self._instrument_bank, self._instrument_preset = self.audio_engine.get_current_program()
+                self._available_programs = normalize_available_programs(self.audio_engine.get_available_programs())
+                self._available_program_names = self._read_available_program_names(self._available_programs)
+                self._sync_instrument_choices()
+                self._refresh_program_controls()
             self.audio_available = not isinstance(self.audio_engine, SilentAudioEngine)
             self._audio_error_reported = False
-            self._audio_failure_count = getattr(self.audio_engine, 'failure_count', lambda: 0)()
             self._audio_startup_error = ''
-            self.window.set_instruments(self._instruments, self._instrument_id)
-            self._refresh_program_controls()
             if self._audio_session.is_latest(result.request):
                 self._audio_request = None
                 self.window.set_audio_loading('')
                 if result.request.persist:
+                    self._unavailable_preference = None
                     self._schedule_persist()
             self._refresh_stats_ui()
+            if not recovering:
+                self._audio_failure_count = getattr(self.audio_engine, 'failure_count', lambda: 0)()
+        except AudioOutputError as exc:
+            self._handle_output_failure(exc)
         except Exception as exc:
             self._report_audio_error(exc)
         finally:
@@ -522,16 +550,23 @@ class PianoAppController(QObject):
             self._audio_request = None
             self._audio_health_timer.stop()
             self.window.set_audio_loading('')
-            self.window.set_instruments(self._instruments, self._instrument_id)
+            self._sync_instrument_choices()
             self._audio_session.close()
             self.window.show_warning('Audio Error', f'Audio cleanup failed. Please restart OpenPiano.\n{result.error}')
             return
         if self._is_shutdown or not self._audio_session.is_latest(result.request):
             return
-        self._audio_handoff = False
         self._audio_request = None
-        self.window.set_audio_loading('')
-        self.window.set_instruments(self._instruments, self._instrument_id)
+        self._audio_handoff = False
+        if (result.request.retry and self._output_recovery_attempts
+                and isinstance(result.error, AudioOutputError)
+                and result.error.code in (AUDCLNT_E_DEVICE_INVALIDATED, E_NOTFOUND)):
+            if self._output_recovery_attempts > 1 or result.error.code == E_NOTFOUND:
+                self._output_retry_at = time.monotonic() + OUTPUT_RETRY_SECONDS
+            return
+        waiting = self._output_recovery_attempts > 0 and not self.audio_available and not result.request.retry
+        self.window.set_audio_loading('', waiting=waiting)
+        self._sync_instrument_choices()
         if result.request.startup and not self._startup_fallback_attempted and not isinstance(result.error, AudioOutputError):
             self._startup_fallback_attempted = True
             fallback = select_fallback_instrument(self._instruments)
@@ -546,21 +581,55 @@ class PianoAppController(QObject):
             self.window.show_warning('Instrument Error', f'Failed to load instrument:\n{result.error}')
 
     def _poll_audio_health(self) -> None:
-        if self._is_shutdown or self._audio_handoff or self._audio_error_reported:
+        if self._is_shutdown or self._audio_error_reported or self._audio_handoff:
+            return
+        if self._output_recovery_attempts and not self.audio_available:
+            if self._audio_request is None and (
+                    time.monotonic() >= self._output_retry_at or self._audio_session.output_changed()):
+                self._output_recovery_attempts += 1
+                self._retry_audio()
             return
         try:
             count = getattr(self.audio_engine, 'failure_count', lambda: 0)()
+            self._output_recovery_attempts = 0
             if count > self._audio_failure_count:
                 self._report_audio_error(RuntimeError('The audio renderer reported a failed block.'))
             self._audio_failure_count = count
+        except AudioOutputError as exc:
+            self._handle_output_failure(exc)
         except Exception as exc:
             self._report_audio_error(exc)
+
+    def _handle_output_failure(self, error: AudioOutputError) -> None:
+        if error.code == AUDCLNT_E_DEVICE_INVALIDATED:
+            if self._audio_request is not None:
+                return
+            if self._instrument_id in self._instrument_by_id and self._audio_session.can_retry_output:
+                self._stop_all_notes(preserve_pedal=True, midi_cutoff=self._midi_sequence_cutoff)
+                self.audio_engine = SilentAudioEngine()
+                self.audio_available = False
+                if self._output_recovery_attempts:
+                    self._output_retry_at = time.monotonic() + OUTPUT_RETRY_SECONDS
+                    self.window.set_audio_loading('', waiting=True)
+                    return
+                self._output_retry_at = 0.0
+                self._output_recovery_attempts = 1
+                self._retry_audio()
+                return
+        self._report_audio_error(error)
 
     def _report_audio_error(self, error) -> None:
         if self._is_shutdown or self._audio_error_reported:
             return
+        detail = str(error)
+        if isinstance(error, AudioOutputError) and (
+            error.code == AUDCLNT_E_DEVICE_INVALIDATED or
+            (self._output_recovery_attempts and error.code == E_NOTFOUND)
+        ):
+            detail = 'Your audio device is no longer available. Reconnect it or select another output in Windows.'
+        self._output_recovery_attempts = 0
         self._audio_error_reported = True
-        QTimer.singleShot(0, lambda: self._handle_audio_error(str(error)))
+        QTimer.singleShot(0, self, lambda: self._handle_audio_error(detail))
 
     def _handle_audio_error(self, detail: str) -> None:
         if self._is_shutdown or self._audio_session.terminal_error is not None:
@@ -575,9 +644,9 @@ class PianoAppController(QObject):
     def _retry_audio(self) -> None:
         if self._is_shutdown or self._audio_session.terminal_error is not None:
             return
-        if not self._audio_handoff:
+        if not self._output_recovery_attempts and not self._audio_handoff:
             self._stop_all_notes(preserve_pedal=True)
-        self._audio_handoff = True
+            self._audio_handoff = True
         instrument = self._instrument_by_id.get(self._instrument_id)
         if instrument is None or not self._audio_session.can_retry_output:
             fallback = instrument or select_fallback_instrument(self._instruments)
@@ -587,10 +656,13 @@ class PianoAppController(QObject):
                 self._apply_instrument_selection(fallback.id, bank, preset, persist=False, startup=True)
             else:
                 self._audio_handoff = False
+                self._output_recovery_attempts = 0
+                self.window.set_audio_loading('')
             return
         self._audio_request = self._audio_session.request(instrument.id, str(instrument.path),
             self._instrument_bank, self._instrument_preset, self._volume, retry=True)
-        self.window.set_audio_loading(instrument.name)
+        if self._output_recovery_attempts <= 1:
+            self.window.set_audio_loading(instrument.name, waiting=bool(self._output_recovery_attempts))
 
     def wait_for_audio_shutdown(self, timeout=None) -> bool:
         started = time.monotonic()
@@ -694,12 +766,16 @@ class PianoAppController(QObject):
         self._midi_dropdown_refresh_active = True
         self._midi_dropdown_refresh_id += 1
         refresh_id = self._midi_dropdown_refresh_id
-        worker = threading.Thread(
-            target=self._midi_dropdown_refresh_worker,
-            args=(preferred, refresh_id),
-            daemon=True,
-        )
-        worker.start()
+        try:
+            worker = threading.Thread(
+                target=self._midi_dropdown_refresh_worker,
+                args=(preferred, refresh_id),
+                daemon=True,
+            )
+            worker.start()
+        except Exception as exc:
+            self._midi_dropdown_refresh_active = False
+            self.window.show_warning("MIDI Input", f"Could not refresh MIDI inputs:\n{exc}")
 
     def _midi_dropdown_refresh_worker(self, preferred_device: str, refresh_id: int) -> None:
         preferred = str(preferred_device).strip()
@@ -729,7 +805,6 @@ class PianoAppController(QObject):
             return
 
     def _finish_midi_dropdown_refresh(self, result: dict[str, object]) -> None:
-        self._midi_dropdown_refresh_active = False
         if self._is_shutdown:
             return
         try:
@@ -739,6 +814,7 @@ class PianoAppController(QObject):
         if refresh_id and refresh_id != self._midi_dropdown_refresh_id:
             return
 
+        self._midi_dropdown_refresh_active = False
         devices_raw = result.get("devices", [])
         devices: list[str] = []
         if isinstance(devices_raw, list):
@@ -766,14 +842,17 @@ class PianoAppController(QObject):
                     self._midi_manager.open_device(requested_preferred)
                     selected = requested_preferred
                 except Exception:
-                    selected = reported_selected if reported_selected in devices else ""
-        elif current_preferred in devices:
-            selected = current_preferred
+                    selected = ""
 
         self.window.set_midi_input_devices(devices, selected)
 
+    def _invalidate_midi_dropdown_refresh(self) -> None:
+        self._midi_dropdown_refresh_id += 1
+        self._midi_dropdown_refresh_active = False
+
     def _restore_midi_input_device(self, persist: bool, show_warning: bool) -> None:
-        self._midi_input_device = self._midi_routing.restore_device(
+        self._invalidate_midi_dropdown_refresh()
+        self._midi_routing.restore_device(
             preferred_device=self._midi_input_device,
             set_devices=self.window.set_midi_input_devices,
             show_warning=self.window.show_warning,
@@ -869,6 +948,18 @@ class PianoAppController(QObject):
             source=source, input_value=value if input_value is None else input_value,
             timestamp=timestamp, recapture_owned=recapture_owned)
 
+    def _restore_midi_snapshot(self) -> None:
+        snapshot = getattr(self._midi_manager, 'input_snapshot', None)
+        if not callable(snapshot):
+            return
+        _, sequence, pedals = snapshot()
+        if not pedals and self._pedal_state.controls_damping:
+            self._reset_midi_input()
+        self._midi_sequence_cutoff = sequence
+        self._midi_pedal_values = pedals
+        if pedals:
+            self._pedal_state.set_midi(max(pedals.values()))
+
     def _reset_midi_input(self) -> None:
         self._midi_input_epoch += 1
         self._midi_sequence_cutoff = 0
@@ -905,17 +996,28 @@ class PianoAppController(QObject):
                 return
         elif epoch != self._midi_input_epoch:
             return
+        self._invalidate_midi_dropdown_refresh()
         self._midi_manager.close()
         self._reset_midi_input()
+        self.window.remove_midi_input_device(self._midi_input_device)
+
+    def _sync_instrument_choices(self) -> None:
+        active = self._instrument_by_id.get(self._instrument_id)
+        self._instrument_by_id = {item.id: item for item in self._instruments}
+        choices = self._instruments
+        if active and self.audio_available and active.id not in self._instrument_by_id:
+            self._instrument_by_id[active.id] = active
+            choices = [*choices, active]
+        self.window.set_instruments(choices, self._instrument_id)
 
     def _refresh_instruments(self) -> None:
+        self._unavailable_instruments.clear()
         try:
             self._instruments = list(self._instrument_provider())
         except Exception as exc:
             self._instruments = []
             _ = exc
-        self._instrument_by_id = {item.id: item for item in self._instruments}
-        self.window.set_instruments(self._instruments, self._instrument_id)
+        self._sync_instrument_choices()
         self._piano_download_installed = any(is_hifi_piano(item) for item in self._instruments)
         if not self._piano_download_active:
             self.window.set_piano_download_state(
@@ -926,6 +1028,11 @@ class PianoAppController(QObject):
             )
 
     def _apply_startup_instrument(self) -> None:
+        source = self._instrument_id.partition(":")[0] + ":"
+        if self._instrument_id not in self._instrument_by_id and (
+            self._instrument_id in self._unavailable_instruments or source in self._unavailable_instruments
+        ):
+            self._unavailable_preference = (self._instrument_id, self._instrument_bank, self._instrument_preset)
         if not self._instruments:
             self._instrument_id = ""
             self._available_programs = {}
@@ -1092,6 +1199,7 @@ class PianoAppController(QObject):
         self._instrument_preset = int(current_preset)
         self._refresh_program_controls()
         if persist:
+            self._unavailable_preference = None
             self._schedule_persist()
         return True
 
@@ -1125,7 +1233,6 @@ class PianoAppController(QObject):
         for note in self._note_sources:
             self.window.piano_widget.set_pressed(note, True)
         self._sync_piano_label_visibility()
-        self.window.piano_widget.set_ui_scale(self._ui_scale)
         self.window.set_mode(mode)
         self.window.set_window_key_count(len(self._keys))
         self.window.refresh_fixed_size()
@@ -1133,6 +1240,11 @@ class PianoAppController(QObject):
             self._schedule_persist()
 
     def _on_instrument_changed(self, instrument_id: str) -> None:
+        if instrument_id == self._instrument_id and self.audio_available and self._audio_request is None:
+            if self._unavailable_preference is not None:
+                self._unavailable_preference = None
+                self._schedule_persist()
+            return
         self._apply_instrument_selection(
             instrument_id,
             self._instrument_bank,
@@ -1246,7 +1358,7 @@ class PianoAppController(QObject):
         if not self._keybind_edit_active:
             return
         self._set_keybind_editor_status(
-            "Keybind editing is active. Press Save to apply changes or Discard to cancel.",
+            "Save or discard your key changes to continue.",
         )
 
     def _on_change_keybinds_requested(self) -> None:
@@ -1260,9 +1372,7 @@ class PianoAppController(QObject):
         self.window.piano_widget.set_keybind_edit_mode(True, None)
         self._apply_mode(self._mode, persist=False, mapping_full=self._keybind_staging_map_full)
         self.window.piano_widget.set_label_visibility(True, self._show_note_labels)
-        self._set_keybind_editor_status(
-            "Select a piano key, then press a keyboard or mouse combination. Delete clears its binding. Ctrl+Z undoes the last change. Choose Save or Discard when finished.",
-        )
+        self._set_keybind_editor_status()
         self.window.piano_widget.setFocus()
 
     def _on_done_keybinds_requested(self) -> None:
@@ -1301,9 +1411,9 @@ class PianoAppController(QObject):
             self._apply_mode(self._mode, persist=False, mapping_full=self._keybind_staging_map_full)
             self.window.piano_widget.set_keybind_edit_mode(True, self._keybind_selected_note)
         self._set_keybind_editor_status(
-            "All 61-key and 88-key bindings are set to defaults. Choose Save to apply or Discard to cancel. Ctrl+Z undoes the reset."
+            "Choose Save to keep the default keys. Ctrl+Z undoes the reset."
             if previous else
-            "All 61-key and 88-key bindings already use defaults. Choose Save or Discard when finished.",
+            "Both layouts already use the default keys.",
         )
         self.window.ensure_settings_target_visible(self.window.keybind_hint_label)
         self.window.piano_widget.setFocus()
@@ -1337,11 +1447,11 @@ class PianoAppController(QObject):
             note in change for change in self._keybind_edit_undo_stack
         ):
             self._set_keybind_editor_status(
-                f"{note_label}: the older binding could not be matched to a physical key. Press a new combination, or Delete to clear it.",
+                f"The old key for {note_label} isn't recognized. Assign a new one or press Delete to clear it.",
             )
             return
         self._set_keybind_editor_status(
-            f"{note_label} selected. Press a combination to assign, or Delete to clear. Current: {binding_label}",
+            f"{note_label} ({binding_label}). Press a new key or mouse button, or Delete to clear.",
         )
 
     def _assign_binding_to_selected_note(self, binding: Binding | None) -> bool:
@@ -1355,7 +1465,7 @@ class PianoAppController(QObject):
             note_label = self._note_labels.get(target_note, f"MIDI {target_note}")
             binding_label = binding_to_inline_label(binding) if binding is not None else "Unassigned"
             self._set_keybind_editor_status(
-                f"{note_label} is already mapped to {binding_label}. Select another key or click Save/Discard.",
+                f"{note_label} already uses {binding_label}." if binding else f"{note_label} has no key assigned.",
             )
             return True
         self._keybind_edit_undo_stack.append({target_note: previous_binding})
@@ -1366,7 +1476,7 @@ class PianoAppController(QObject):
         note_label = self._note_labels.get(target_note, f"MIDI {target_note}")
         binding_label = binding_to_inline_label(binding) if binding is not None else "Unassigned"
         self._set_keybind_editor_status(
-            f"{note_label} mapped to {binding_label}. Select another key or click Save/Discard.",
+            f"{binding_label} now plays {note_label}." if binding else f"Key cleared for {note_label}.",
         )
         return True
 
@@ -1374,7 +1484,7 @@ class PianoAppController(QObject):
         if not self._keybind_edit_active:
             return False
         if not self._keybind_edit_undo_stack:
-            self._set_keybind_editor_status("No keybind changes to undo. Press Save or Discard.")
+            self._set_keybind_editor_status("No changes to undo.")
             return True
         previous = self._keybind_edit_undo_stack.pop()
         self._keybind_staging_map_full.update(previous)
@@ -1385,13 +1495,13 @@ class PianoAppController(QObject):
         self.window.piano_widget.set_keybind_edit_mode(True, self._keybind_selected_note)
         self.window.piano_widget.set_selected_keybind_note(self._keybind_selected_note)
         if len(previous) > 1:
-            self._set_keybind_editor_status("Reset undone. Previous bindings restored. Choose Save or Discard when finished.")
+            self._set_keybind_editor_status("Reset undone. Your previous keys are back.")
             return True
         note_label = self._note_labels.get(note, f"MIDI {note}")
         previous_binding = previous[note]
         binding_label = binding_to_inline_label(previous_binding) if previous_binding is not None else "Unassigned"
         self._set_keybind_editor_status(
-            f"Undo applied. {note_label} reverted to {binding_label}. Press Save or Discard when finished.",
+            f"{binding_label} plays {note_label} again." if previous_binding else f"{note_label} is unassigned again.",
         )
         return True
 
@@ -1504,9 +1614,17 @@ class PianoAppController(QObject):
         self._schedule_persist()
 
     def _on_midi_input_device_changed(self, device: str) -> None:
+        chosen = str(device).strip()
+        if chosen == self._midi_manager.current_device():
+            if not chosen:
+                self._invalidate_midi_dropdown_refresh()
+                if self._midi_input_device:
+                    self._midi_input_device = ""
+                    self._schedule_persist()
+            return
         self._midi_manager.close()
         self._reset_midi_input()
-        self._midi_input_device = str(device).strip()
+        self._midi_input_device = chosen
         self._restore_midi_input_device(persist=True, show_warning=True)
 
     def _on_recording_toggled(self, active: bool) -> None:
@@ -1517,7 +1635,9 @@ class PianoAppController(QObject):
             self.window.set_recording_state(active=False, has_take=self._recorder.has_take())
             return
         if bool(active):
-            self._update_take_saved = False
+            self._close_after_recording_save = False
+            self._approved_sheet_revision = None
+            self._recording_saved = False
             self._recorder.start()
             self._ensure_stats_timer()
             self._recording_started_at = time.monotonic()
@@ -1534,7 +1654,7 @@ class PianoAppController(QObject):
         self.window.set_recording_state(active=False, has_take=self._recorder.has_take())
         self.window.set_recording_elapsed(self._recording_elapsed_seconds)
 
-    def _on_save_recording_requested(self) -> None:
+    def _on_save_recording_requested(self, *, close_after=False) -> None:
         if self._recorder.is_recording:
             return
         if self._recording_save_active:
@@ -1551,7 +1671,7 @@ class PianoAppController(QObject):
                 "MIDI / WAV Files (*.mid *.wav);;MIDI Files (*.mid);;WAV Files (*.wav)",
             )
         finally:
-            self.window._restore_cursor_state_after_modal()
+            self.window._restore_focus_after_modal()
         if not path_text:
             return
         destination = destination_with_selected_suffix(path_text, selected_filter)
@@ -1576,16 +1696,21 @@ class PianoAppController(QObject):
                 return
 
         self._recording_save_active = True
+        self._close_after_recording_save = close_after
         self._recording_save_stop_event.clear()
         self.window.set_recording_save_busy(True)
-        worker = threading.Thread(
-            target=self._recording_save_worker,
-            args=(destination, save_args),
-            name='OpenPiano recording export',
-            daemon=False,
-        )
-        self._recording_save_thread = worker
-        worker.start()
+        try:
+            worker = threading.Thread(
+                target=self._recording_save_worker,
+                args=(destination, save_args),
+                name='OpenPiano recording export',
+                daemon=False,
+            )
+            self._recording_save_thread = worker
+            worker.start()
+        except Exception as exc:
+            self._recording_save_thread = None
+            self._finish_recording_save({"error": str(exc)})
 
     def _recording_save_worker(self, destination: Path, save_args: dict[str, object]) -> None:
         result: dict[str, object] = {"ok": False, "error": "", "path": str(destination)}
@@ -1611,19 +1736,31 @@ class PianoAppController(QObject):
         self._recording_save_active = False
         if self._is_shutdown:
             return
+        if self._export_close_prompt is not None:
+            self._export_close_prompt.reject()
         self.window.set_recording_save_busy(False)
         self.window.set_recording_state(active=False, has_take=self._recorder.has_take())
-        if bool(result.get("cancelled")):
-            return
         if bool(result.get("ok")):
-            self._update_take_saved = True
-            self.window.show_info("Recording", "Recording saved.")
+            self._recording_saved = True
+            if self._close_after_recording_save:
+                QTimer.singleShot(0, self, self._close_after_export)
+            else:
+                self.window.show_info("Recording", "Recording saved.")
+            return
+        self._close_after_recording_save = False
+        self._approved_sheet_revision = None
+        if result.get("cancelled"):
             return
         error = str(result.get("error") or "Unknown error")
         self.window.show_warning(
             "Recording",
             f"Could not save recording:\n{error}",
         )
+
+    def _close_after_export(self) -> None:
+        if (self._close_after_recording_save and not self._recording_save_active
+                and not self._is_shutdown and QApplication.activeModalWidget() is None):
+            self.window.close()
 
     def _on_all_notes_off_requested(self) -> None:
         self._stop_all_notes()
@@ -1643,9 +1780,6 @@ class PianoAppController(QObject):
         if not self._tutorial_flow.start():
             return
         self._sync_tutorial_state_from_service()
-        self._tutorial_prev_settings_open = self._settings_open
-        self._tutorial_prev_controls_open = self._controls_open
-        self._tutorial_prev_stats_visible = self._show_stats
         self._tutorial_prev_mode = self._mode
         self._stop_all_notes()
         self.window.set_tutorial_mode(True)
@@ -1658,17 +1792,6 @@ class PianoAppController(QObject):
             step = self._tutorial_flow.current_step()
             if step is None:
                 break
-            if bool(step.get("open_settings")) and not self._settings_open:
-                self._settings_open = True
-                self.window.set_settings_visible(True)
-            if bool(step.get("open_controls")) and not self._controls_open:
-                self._controls_open = True
-                self.window.set_controls_visible(True)
-            if bool(step.get("show_stats")) and not self._show_stats:
-                self._show_stats = True
-                self.window.set_stats_visible(True)
-                self._refresh_stats_ui()
-
             mode_value = str(step.get("set_mode", "")).strip()
             if mode_value in ("61", "88"):
                 step_mode: PianoMode = "88" if mode_value == "88" else "61"
@@ -1687,9 +1810,9 @@ class PianoAppController(QObject):
                     break
                 self._sync_tutorial_state_from_service()
                 continue
-            if target_widget is not None:
-                self.window.ensure_settings_target_visible(target_widget)
-                self.window.ensure_controls_target_visible(target_widget)
+            self.window.show_tutorial_target(target_widget)
+            if target_widget is self.window.stats_bar:
+                self._refresh_stats_ui()
 
             self._sync_tutorial_state_from_service()
             self.window.update_tutorial_step(
@@ -1726,26 +1849,17 @@ class PianoAppController(QObject):
         if not self._tutorial_flow.active:
             return
         self._tutorial_flow.end()
-        self._sync_tutorial_state_from_service()
-        self.window.set_tutorial_mode(False)
-
-        restore_settings_open = bool(self._tutorial_prev_settings_open)
-        if self._settings_open != restore_settings_open:
-            self._settings_open = restore_settings_open
-            self.window.set_settings_visible(self._settings_open)
-
-        restore_controls_open = bool(self._tutorial_prev_controls_open)
-        if self._controls_open != restore_controls_open:
-            self._controls_open = restore_controls_open
-            self.window.set_controls_visible(self._controls_open)
-
-        if self._show_stats != self._tutorial_prev_stats_visible:
-            self._show_stats = self._tutorial_prev_stats_visible
-            self.window.set_stats_visible(self._show_stats)
-
         if self._mode != self._tutorial_prev_mode:
             self._apply_mode(self._tutorial_prev_mode, persist=False)
-
+        self.window.set_settings_visible(self._settings_open)
+        self.window.set_controls_visible(self._controls_open)
+        self.window.set_stats_visible(self._show_stats)
+        self.window.set_tutorial_mode(False)
+        self._sync_tutorial_state_from_service()
+        self._restore_midi_snapshot()
+        self._sync_pedal_event('panic')
+        self._refresh_sustain_deadlines()
+        self._mark_stats_dirty()
         self.window.piano_widget.setFocus()
 
     def _on_website_requested(self) -> None:
@@ -1755,6 +1869,8 @@ class PianoAppController(QObject):
         QDesktopServices.openUrl(QUrl(DONATE_PAGE_URL))
 
     def _format_tutorial_step_body(self, step: TutorialStep) -> str:
+        if "viewer_body" in step and self.window.sheets.view is not self.window.sheets.editor:
+            return str(step["viewer_body"])
         body = str(step.get("body", ""))
         if "{soundfonts_dir}" not in body:
             return body
@@ -1773,13 +1889,18 @@ class PianoAppController(QObject):
         self._midi_manager.close()
         self._reset_midi_input()
         defaults = AppSettings()
+        self.window.sheet_autosave.setChecked(defaults.sheet_autosave)
+        self.window.sheets.preferred_height = defaults.sheet_height
+        self.window.sheets.delay = defaults.sheet_delay
+        self.window.sheets.speed.setValue(defaults.sheet_speed)
+        self.window.sheets.text_percent = defaults.sheet_text_size
+        if self.window.sheets.view is self.window.sheets.editor:
+            self.window.sheets.size_step.setValue(defaults.sheet_text_size)
 
         self._mode = defaults.mode
         self._volume = defaults.volume
         self._velocity = defaults.velocity
-        self._instrument_id = defaults.instrument_id
-        self._instrument_bank = defaults.instrument_bank
-        self._instrument_preset = defaults.instrument_preset
+        self._unavailable_preference = None
         self._show_stats = defaults.show_stats
         self._controls_open = defaults.controls_open
         self._settings_open = False
@@ -1816,24 +1937,23 @@ class PianoAppController(QObject):
         self._apply_theme()
         self._apply_ui_state_to_window()
         self._apply_desired_volume()
-        self._recording_started_at = 0.0
-        self._recording_elapsed_seconds = 0
-        self.window.set_recording_elapsed(0)
-
         self._apply_mode(self._mode, persist=False)
         self._refresh_instruments()
         self._refresh_midi_inputs()
         self._restore_midi_input_device(persist=False, show_warning=False)
         fallback = select_fallback_instrument(self._instruments)
         if fallback is not None:
-            self._apply_instrument_selection(
+            if self._apply_instrument_selection(
                 fallback.id,
                 defaults.instrument_bank,
                 defaults.instrument_preset,
-                persist=False,
-            )
-        else:
+                persist=True,
+            ):
+                self._reset_request_serial = self._audio_request.serial
+        elif not self.audio_available:
             self._instrument_id = ""
+            self._instrument_bank = defaults.instrument_bank
+            self._instrument_preset = defaults.instrument_preset
             self._available_programs = {}
             self._available_program_names = {}
             self._set_bank_preset_options([], [], 0, 0)
@@ -1913,6 +2033,8 @@ class PianoAppController(QObject):
         self._mark_stats_dirty()
 
     def _is_main_window_key_context(self, watched: QObject) -> bool:
+        if QApplication.activeModalWidget() is not None:
+            return False
         if watched is self.window or watched is self.window.piano_widget:
             return True
         if is_descendant_of(watched, self.window):
@@ -1932,10 +2054,32 @@ class PianoAppController(QObject):
         focus = QApplication.focusWidget()
         return focus is None or focus is self.window or focus is self.window.piano_widget
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:              
+    def _confirm_window_close(self) -> bool:
+        empty_recording = self._recorder.is_recording and not self._recorder.has_take()
+        if not empty_recording and not self._confirm_recording_close():
+            return False
+        sheets = self.window.sheets
+        document = sheets.editor.document()
+        if self._approved_sheet_revision != document.revision() and not sheets.allow_replace(closing=True):
+            return False
+        if empty_recording:
+            self._approved_sheet_revision = document.revision()
+            return self._confirm_recording_close()
+        return True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.ApplicationActivate:
             self._refresh_keyboard_layout()
+        if self._close_after_recording_save and watched is self.window and event.type() == QEvent.WindowUnblocked:
+            QTimer.singleShot(0, self, self._close_after_export)
         if watched is self.window and event.type() == QEvent.Close:
+            self._close_after_recording_save = False
+            if not self._is_shutdown and not self._update_close_approved:
+                if not self._confirm_window_close():
+                    if not self._close_after_recording_save:
+                        self._approved_sheet_revision = None
+                    event.ignore()
+                    return True
             self.shutdown()
             return False
         if watched is self.window and event.type() == QEvent.Move:
@@ -1945,7 +2089,7 @@ class PianoAppController(QObject):
             self._stop_local_notes()
             self._refresh_stats_ui()
             return False
-        if watched in {self.window, self.window.piano_widget} and event.type() == QEvent.FocusOut:
+        if event.type() == QEvent.FocusOut and (watched is self.window or watched is self.window.piano_widget):
             self._stop_local_notes()
             self._refresh_stats_ui()
             return False
@@ -1994,6 +2138,16 @@ class PianoAppController(QObject):
     def _step_transpose(self, delta: int) -> None:
         self._on_transpose_changed(self._transpose + delta)
 
+    def _set_space_pressed(self, pressed: bool) -> None:
+        if self._space_override_off == pressed:
+            return
+        self._space_override_off = pressed
+        self._sync_pedal_event('space')
+        if self._pedal_state.controls_damping:
+            self._refresh_sustain_deadlines()
+        self._apply_sustain_gate_target()
+        self._mark_stats_dirty()
+
     def _handle_key_press_event(self, event: QKeyEvent) -> bool:
         key = int(event.key())
         if self._tutorial_active:
@@ -2012,20 +2166,20 @@ class PianoAppController(QObject):
                 return self._undo_last_keybind_assignment()
             if key == int(Qt.Key.Key_Delete) and not self._is_keypad_event(event):
                 if self._keybind_selected_note is None:
-                    self._set_keybind_editor_status("Select a piano key first, then press Delete to clear its binding.")
+                    self._set_keybind_editor_status("Select the piano key you want to clear.")
                 else:
                     self._assign_binding_to_selected_note(None)
                 return True
             binding = self._binding_from_key_event(event)
             if binding is None:
-                self._set_keybind_editor_status("This key cannot be assigned. Select a piano key and press another combination.")
+                self._set_keybind_editor_status("This key can't be assigned. Try another.")
                 return True
             reserved = binding_reserved_reason(binding)
             if reserved:
                 self._set_keybind_editor_status(reserved)
                 return True
             if self._keybind_selected_note is None:
-                self._set_keybind_editor_status("Select a piano key first, then press a combination.")
+                self._set_keybind_editor_status("Select a piano key first.")
                 return True
             self._assign_binding_to_selected_note(binding)
             return True
@@ -2045,18 +2199,8 @@ class PianoAppController(QObject):
             return True
 
         if key == int(Qt.Key.Key_Space):
-            if event.isAutoRepeat():
-                return True
-            state_changed = False
-            if not self._space_override_off:
-                self._space_override_off = True
-                state_changed = True
-            if state_changed:
-                self._sync_pedal_event('space')
-                if self._pedal_state.controls_damping:
-                    self._refresh_sustain_deadlines()
-                self._apply_sustain_gate_target()
-                self._mark_stats_dirty()
+            if not event.isAutoRepeat():
+                self._set_space_pressed(True)
             return True
 
         binding = self._binding_from_key_event(event)
@@ -2088,18 +2232,8 @@ class PianoAppController(QObject):
             return True
 
         if key == int(Qt.Key.Key_Space):
-            if event.isAutoRepeat():
-                return True
-            state_changed = False
-            if self._space_override_off:
-                self._space_override_off = False
-                state_changed = True
-            if state_changed:
-                self._sync_pedal_event('space')
-                if self._pedal_state.controls_damping:
-                    self._refresh_sustain_deadlines()
-                self._apply_sustain_gate_target()
-                self._mark_stats_dirty()
+            if not event.isAutoRepeat():
+                self._set_space_pressed(False)
             return True
 
         if event.isAutoRepeat():
@@ -2196,7 +2330,7 @@ class PianoAppController(QObject):
             event.accept()
             return True
         if self._keybind_selected_note is None:
-            self._set_keybind_editor_status("Select a piano key first, then press a combo.")
+            self._set_keybind_editor_status("Select a piano key first.")
             event.accept()
             return True
         self._assign_binding_to_selected_note(binding)
@@ -2730,12 +2864,18 @@ class PianoAppController(QObject):
         self._save_timer.start()
 
     def _persist_settings_now(self) -> None:
+        instrument, bank, preset = self._unavailable_preference or (
+            self._instrument_id, self._instrument_bank, self._instrument_preset
+        )
+        request = self._audio_request
+        if self._is_shutdown and request is not None and request.serial == self._reset_request_serial:
+            instrument, bank, preset = request.instrument_id, request.bank, request.preset
         settings = AppSettings(
-            mode=self._mode,
-            instrument_id=self._instrument_id,
+            mode=self._tutorial_prev_mode if self._tutorial_active else self._mode,
+            instrument_id=instrument,
             volume=self._volume,
             velocity=self._velocity,
-            show_stats=self._tutorial_prev_stats_visible if self._tutorial_active else self._show_stats,
+            show_stats=self._show_stats,
             controls_open=self._controls_open,
             transpose=self._transpose,
             sustain_percent=self._sustain_percent,
@@ -2743,13 +2883,18 @@ class PianoAppController(QObject):
             hold_space_for_sustain=self._hold_space_for_sustain,
             show_key_labels=self._show_key_labels,
             show_note_labels=self._show_note_labels,
-            instrument_bank=self._instrument_bank,
-            instrument_preset=self._instrument_preset,
+            instrument_bank=bank,
+            instrument_preset=preset,
             theme_mode=self._theme_mode,
             ui_scale=self._ui_scale,
             piano_style=self._piano_style,
             animation_speed=self._animation_speed,
             auto_check_updates=self._auto_check_updates,
+            sheet_autosave=self.window.sheets.autosave,
+            sheet_height=self.window.sheets.preferred_height,
+            sheet_delay=self.window.sheets.delay,
+            sheet_speed=self.window.sheets.speed.value(),
+            sheet_text_size=self.window.sheets.text_percent,
             midi_input_device=self._midi_input_device,
             white_key_color=self._white_key_color,
             white_key_pressed_color=self._white_key_pressed_color,
@@ -2779,7 +2924,7 @@ class PianoAppController(QObject):
             self._on_keybind_note_selected(self._keybind_selected_note)
 
     def _on_window_moved(self) -> None:
-        if self._is_shutdown or not self.window.isVisible() or self.window.isFullScreen():
+        if self._is_shutdown or self._tutorial_active or not self.window.isVisible() or self.window.isFullScreen():
             return
         position = self.window.pos()
         x = int(position.x())
@@ -2801,19 +2946,24 @@ class PianoAppController(QObject):
         if self._is_shutdown:
             return
         with self._update_lock:
-            if self._update_check_active or self._update_install_active:
-                if manual:
-                    self.window.show_info("Update Check", "An update operation is already in progress.")
-                return
-            self._update_stop_event.clear()
-            self._update_check_active = True
+            busy = self._update_check_active or self._update_install_active
+            if not busy:
+                self._update_stop_event.clear()
+                self._update_check_active = True
+        if busy:
+            if manual:
+                self.window.show_info("Update Check", "An update operation is already in progress.")
+            return
 
-        worker = threading.Thread(
-            target=self._update_check_worker,
-            args=(manual,),
-            daemon=True,
-        )
-        worker.start()
+        try:
+            worker = threading.Thread(
+                target=self._update_check_worker,
+                args=(manual,),
+                daemon=True,
+            )
+            worker.start()
+        except Exception as exc:
+            self._finish_update_check(manual, {"status": "error", "error": str(exc)})
 
     def _update_check_worker(self, manual: bool) -> None:
         if self._is_shutdown:
@@ -2846,12 +2996,15 @@ class PianoAppController(QObject):
             allow_cancel=True,
         )
         self.window.set_update_progress(0, "Preparing update...")
-        worker = threading.Thread(
-            target=self._update_install_worker,
-            args=(dict(payload),),
-            daemon=True,
-        )
-        worker.start()
+        try:
+            worker = threading.Thread(
+                target=self._update_install_worker,
+                args=(dict(payload),),
+                daemon=True,
+            )
+            worker.start()
+        except Exception as exc:
+            self._finish_update_install({"status": "error", "error": str(exc), "url": payload.get("url")})
 
     def _update_install_worker(self, payload: dict[str, object]) -> None:
         if self._is_shutdown:
@@ -2958,6 +3111,8 @@ class PianoAppController(QObject):
             default_restart=True,
             requires_elevation=requires_elevation,
         )
+        if continue_update:
+            continue_update = self.window.sheets.allow_replace(closing=True)
         self._update_handoff_continue = bool(continue_update)
         self._update_handoff_restart = bool(restart_after)
         self._update_handoff_event.set()
@@ -3028,6 +3183,7 @@ class PianoAppController(QObject):
             self.window.close_update_progress()
             return
         if status == "ready":
+            self._update_close_approved = True
             version = str(payload.get("version") or "")
             if bool(payload.get("restart_after_update", True)):
                 self.window.set_update_progress(
@@ -3057,25 +3213,49 @@ class PianoAppController(QObject):
         return ""
 
     def _confirm_update_recording(self) -> bool:
-        if not self._recorder.has_take() or self._update_take_saved:
+        return self._confirm_recording_close(updating=True)
+
+    def _confirm_recording_close(self, *, updating=False) -> bool:
+        if self._recording_save_active:
+            if updating or self._export_close_prompt is not None:
+                return False
+            return self._confirm_export_close()
+        if not self._recorder.has_take() or self._recording_saved:
             return True
-        prompt = QMessageBox(self.window)
-        with self.window._transient_dialog(prompt):
-            prompt.setOption(QMessageBox.Option.DontUseNativeDialog, True)
-            prompt.setWindowTitle("Save recording before updating?")
-            prompt.setWindowIcon(self.window.windowIcon())
-            prompt.setText("This recording has not been saved. Save it before installing the update?")
-            prompt.setTextFormat(Qt.TextFormat.PlainText)
-            prompt.setStandardButtons(QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
-            prompt.setDefaultButton(QMessageBox.Save)
-            prompt.setStyleSheet(get_update_dialog(self.window).styleSheet())
-            answer = prompt.exec()
+        if updating:
+            text = "Save this recording before installing the update?"
+        elif self._recorder.is_recording:
+            text = "Stop and save this recording before closing OpenPiano?"
+        else:
+            text = "Save this recording before closing OpenPiano?"
+        answer = self.window._show_themed_message(
+            icon=QMessageBox.NoIcon, title="Save recording?", text=text,
+            buttons=QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            default_button=QMessageBox.Save,
+        )
         if answer == QMessageBox.Save:
-            self._on_save_recording_requested()
-            return False
-        if answer == QMessageBox.Discard:
-            return True
-        return False
+            if self._recorder.is_recording:
+                self._on_recording_toggled(False)
+            self._on_save_recording_requested(close_after=not updating)
+        return answer == QMessageBox.Discard
+
+    def _confirm_export_close(self) -> bool:
+        with self.window.themed_message(
+            icon=QMessageBox.NoIcon, title="Saving recording",
+            text="Wait for the export to finish? Closing now will discard any unsaved recording.",
+            buttons=QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            default_button=QMessageBox.Save,
+        ) as prompt:
+            prompt.button(QMessageBox.Save).setText("Finish and close")
+            prompt.button(QMessageBox.Discard).setText("Cancel export and close")
+            prompt.button(QMessageBox.Cancel).setText("Keep open")
+            self._export_close_prompt = prompt
+            try:
+                answer = prompt.exec()
+            finally:
+                self._export_close_prompt = None
+        self._close_after_recording_save = answer == QMessageBox.Save and self._recording_save_active
+        return answer == QMessageBox.Discard
 
     @staticmethod
     def _safe_call(action: Callable[[], None]) -> None:
@@ -3088,6 +3268,9 @@ class PianoAppController(QObject):
         if self._is_shutdown:
             return
         self._is_shutdown = True
+        self.window.sheets.stop_scroll()
+        if self.window.sheets.draft_timer.isActive():
+            self.window.sheets.flush_draft()
         self._keyboard_layout_monitor.close()
         self._update_stop_event.set()
         self._recording_save_stop_event.set()

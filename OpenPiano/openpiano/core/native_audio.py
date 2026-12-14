@@ -88,6 +88,38 @@ def configure_wasapi(dll) -> bool:
     return True
 
 
+class AudioEndpointWatch:
+    def __init__(self) -> None:
+        self._dll = None
+        self._handle = None
+        self._revision = 0
+
+    def arm(self) -> None:
+        if not self._handle:
+            dll = native_audio_library()
+            if not all(hasattr(dll, name) for name in (
+                    'op_wasapi_watch_endpoints', 'op_wasapi_unwatch_endpoints', 'op_wasapi_endpoint_revision')):
+                return
+            dll.op_wasapi_watch_endpoints.argtypes = []
+            dll.op_wasapi_watch_endpoints.restype = ctypes.c_void_p
+            dll.op_wasapi_unwatch_endpoints.argtypes = [ctypes.c_void_p]
+            dll.op_wasapi_unwatch_endpoints.restype = None
+            dll.op_wasapi_endpoint_revision.argtypes = []
+            dll.op_wasapi_endpoint_revision.restype = ctypes.c_long
+            self._dll = dll
+            self._handle = dll.op_wasapi_watch_endpoints()
+        if self._handle:
+            self._revision = self._dll.op_wasapi_endpoint_revision()
+
+    def changed(self) -> bool:
+        return bool(self._handle) and self._dll.op_wasapi_endpoint_revision() != self._revision
+
+    def close(self) -> None:
+        if self._handle:
+            self._dll.op_wasapi_unwatch_endpoints(self._handle)
+            self._handle = None
+
+
 class NativeWasapiDriver:
 
     def __init__(self, limiter, sample_rate: int, periods: int = 3, device_id=None) -> None:

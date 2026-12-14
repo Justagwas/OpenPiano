@@ -27,6 +27,63 @@ struct wasapi_output {
 
 static volatile LONG opening = 0;
 
+class EndpointNotifications final : public IMMNotificationClient {
+    volatile LONG references = 1;
+public:
+    volatile LONG revision = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = NULL;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IMMNotificationClient))
+            return E_NOINTERFACE;
+        *out = static_cast<IMMNotificationClient *>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&references); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&references); }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR id) override {
+        if (flow == eRender && role == eMultimedia && id) InterlockedIncrement(&revision);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD state) override {
+        if (state == DEVICE_STATE_ACTIVE) InterlockedIncrement(&revision);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+
+static EndpointNotifications endpoints;
+
+API LONG op_wasapi_endpoint_revision() {
+    return InterlockedCompareExchange(&endpoints.revision, 0, 0);
+}
+
+API IMMDeviceEnumerator *op_wasapi_watch_endpoints() {
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return NULL;
+    IMMDeviceEnumerator *enumerator = NULL;
+    HRESULT result = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator), (void **)&enumerator);
+    if (SUCCEEDED(result)) {
+        if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(&endpoints))) return enumerator;
+        enumerator->Release();
+    }
+    CoUninitialize();
+    return NULL;
+}
+
+API void op_wasapi_unwatch_endpoints(IMMDeviceEnumerator *enumerator) {
+    if (!enumerator) return;
+    enumerator->UnregisterEndpointNotificationCallback(&endpoints);
+    enumerator->Release();
+    CoUninitialize();
+}
+
 static void release(wasapi_output *state) {
     if (InterlockedDecrement(&state->references) != 0) return;
     if (state->thread) CloseHandle(state->thread);

@@ -67,6 +67,7 @@ class _PrerollWriter:
 class MidiRecorder:
     def __init__(self) -> None:
         self._events: list[_MidiEvent] = []
+        self._has_note_on = False
         self._recording = False
         self._start_time = 0.0
         self._preroll_events: list[_MidiEvent] = []
@@ -85,6 +86,7 @@ class MidiRecorder:
         return self._recording
 
     def start(self) -> None:
+        self._has_note_on = False
         self._events.clear()
         self._preroll_events.clear()
         self._take_end_at = None
@@ -125,6 +127,7 @@ class MidiRecorder:
                 midi_only_snapshot=midi_only_snapshot,
             )
         )
+        self._has_note_on = True
 
     def add_note_off(self, note: int, timestamp: float | None = None, *,
                      key_release_fallback: bool = True, damping_resonance: bool = True) -> None:
@@ -162,9 +165,10 @@ class MidiRecorder:
                 recapture_owned=controls_damping if recapture_owned is None else recapture_owned))
 
     def has_take(self) -> bool:
-        return bool(self._normalized_events() or self._preroll_events)
+        return self._has_note_on or bool(self._preroll_events)
 
     def clear(self) -> None:
+        self._has_note_on = False
         self._events.clear()
         self._preroll_events.clear()
         self._take_end_at = None
@@ -531,23 +535,6 @@ class MidiRecorder:
     def _ensure_export_not_stopped(stop_event: Event | None) -> None:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError("Recording export cancelled.")
-
-    @staticmethod
-    def _samples_to_pcm16_bytes(samples) -> bytes:
-        values = samples.tolist() if hasattr(samples, "tolist") else list(samples)
-        if not values:
-            return b""
-        first = values[0]
-        pcm = array("h")
-        if isinstance(first, float):
-            for value in values:
-                scaled = int(round(float(value) * 32767.0))
-                pcm.append(max(-32768, min(32767, scaled)))
-            return pcm.tobytes()
-        for value in values:
-            parsed = int(value)
-            pcm.append(max(-32768, min(32767, parsed)))
-        return pcm.tobytes()
 
     @staticmethod
     def _synth_sfload(synth, soundfont_path: str, *, module=None, stop_event: Event | None = None, capabilities=None) -> int:

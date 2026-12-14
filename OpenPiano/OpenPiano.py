@@ -84,11 +84,20 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon_path)))
     instance_guard = SingleInstanceGuard("OpenPianoMutex")
     if not instance_guard.acquire():
-        QMessageBox.information(
-            None,
-            APP_NAME,
-            "OpenPiano is already running.",
-        )
+        from openpiano.core.settings_store import load_settings
+        from openpiano.core.theme import get_theme
+        from openpiano.ui.modal_utils import apply_dialog_button_cursors, message_box_stylesheet
+
+        settings = load_settings()
+        dialog = QMessageBox()
+        dialog.setOption(QMessageBox.DontUseNativeDialog, True)
+        dialog.setWindowTitle(APP_NAME)
+        dialog.setIcon(QMessageBox.Information)
+        dialog.setText("OpenPiano is already running.")
+        dialog.setStandardButtons(QMessageBox.Ok)
+        dialog.setStyleSheet(message_box_stylesheet(get_theme(settings.theme_mode), settings.ui_scale))
+        apply_dialog_button_cursors(dialog)
+        dialog.exec()
         return 0
 
     controller = None

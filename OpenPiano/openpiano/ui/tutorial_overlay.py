@@ -204,12 +204,10 @@ class TutorialOverlay(QWidget):
         if not bounds.isValid():
             return
 
-        desired_w = min(420, max(300, self.width() - (self._panel_margin * 2)))
-        panel_w = max(220, min(desired_w, bounds.width()))
+        panel_w = min(440, bounds.width())
         self._panel.setFixedWidth(panel_w)
 
-        panel_h = self._panel.sizeHint().height()
-        panel_h = max(120, min(panel_h, bounds.height()))
+        panel_h = min(bounds.height(), max(120, self._panel.heightForWidth(panel_w)))
 
         max_x = bounds.left() + max(0, bounds.width() - panel_w)
         max_y = bounds.top() + max(0, bounds.height() - panel_h)

@@ -16,6 +16,9 @@ _TERMINAL = {'success', 'consumed', 'failed', 'aborted'}
 _ACTIVE = {'arming', 'ready', 'committed', 'installing'}
 _STAGING = re.compile(re.escape(PRODUCT.lower()) + r'-update-[0-9a-f]{32}$')
 
+_LEGACY_STAGING = re.compile(r'openpiano-update-[a-z0-9_]{8}')
+_LEGACY_SETUP = re.compile(r'(OpenPianoSetup(?:-(?:[0-9]+\.[0-9]+\.[0-9]+|latest))?\.exe)(?:\.tmp)?', re.IGNORECASE)
+
 
 class PreparationLease:
     def __init__(self, staging: Path):
@@ -80,7 +83,7 @@ def _processes(names: set[str]) -> list[tuple[int, str, str | None]]:
             raise ctypes.WinError(ctypes.get_last_error())
         while True:
             name = entry.szExeFile.casefold()
-            if name in names or name.endswith('.tmp'):
+            if name in names or name.endswith('.tmp') or _LEGACY_SETUP.fullmatch(name):
                 image = None
                 handle = kernel.OpenProcess(0x1000, False, entry.th32ProcessID)
                 if handle:
@@ -111,15 +114,15 @@ def _staging_path(value: object, storage: Path) -> Path:
 def _active(data: dict, staging: Path, processes, *, parent: bool) -> bool:
     prefix = os.path.normcase(str(staging)) + os.sep
     setup = Path(str(data.get('setup', ''))).name.casefold()
-    engine = Path(setup).with_suffix('.tmp').name if setup else ''
+    setups = {setup} if setup else {p.name.casefold() for p in staging.glob('*.exe')}
+    engines = {Path(name).with_suffix('.tmp').name for name in setups}
     parent_pid = data.get('parent_pid')
     bootloader_pid = data.get('bootloader_pid')
     for pid, name, image in processes:
-        if not setup and name.endswith('.tmp'):
+        if name in engines:
             return True
-        if name == engine and engine:
-            return True
-        if image is None and name in {'updatehelper.exe', setup, engine}:
+        if image is None and (name in setups or name == 'updatehelper.exe'
+                              or (not setup and name.endswith('.tmp'))):
             return True
         if image is not None and image.startswith(prefix):
             return True
@@ -181,6 +184,38 @@ def _forget_ownership(storage: Path, staging: Path):
         _plain_path(storage / '.update-preparation' / (staging.name + '.lock')).unlink(missing_ok=True)
     except (OSError, RuntimeError):
         pass
+
+
+def _clean_legacy_installers(storage: Path, cutoff: float, processes, result: dict) -> None:
+    for folder in storage.iterdir():
+        if not _LEGACY_STAGING.fullmatch(folder.name):
+            continue
+        try:
+            folder = _plain_path(folder)
+            if not folder.is_dir() or folder.stat().st_mtime >= cutoff:
+                continue
+            with _ownership_lease(storage, folder), _preparation_lease(folder):
+                payloads = []
+                for path in folder.iterdir():
+                    match = _LEGACY_SETUP.fullmatch(path.name)
+                    if match is None:
+                        continue
+                    path = _plain_path(path)
+                    if not path.is_file() or path.stat().st_mtime >= cutoff:
+                        break
+                    if _active({'setup': match[1]}, folder, processes, parent=False):
+                        result['retry'] = True
+                        break
+                    payloads.append(path)
+                else:
+                    for path in payloads:
+                        _plain_path(path).unlink()
+                    if not any(folder.iterdir()):
+                        _plain_path(folder).rmdir()
+                        result['removed'].append(str(folder))
+            _forget_ownership(storage, folder)
+        except (OSError, ValueError, RuntimeError):
+            continue
 
 
 def maintain_updates(storage_root: Path | None = None, *, orphans: bool = True) -> dict:
@@ -269,6 +304,8 @@ def maintain_updates(storage_root: Path | None = None, *, orphans: bool = True) 
                 _forget_ownership(storage, staging)
             except (OSError, RuntimeError, ValueError):
                 continue
+        if orphans:
+            _clean_legacy_installers(storage, now - 86400, processes, result)
     except (OSError, RuntimeError):
         result['retry'] = True
     return result
@@ -286,8 +323,9 @@ def discard_staging(staging: Path, storage_root: Path | None = None) -> None:
         with _ownership_lease(storage, staging), _preparation_lease(staging):
             names = {'updatehelper.exe'}
             names.update(path.name.casefold() for path in staging.glob('*.exe'))
-            if not _active({}, staging, _processes(names), parent=False):
-                _remove_staging(staging)
+            if _active({}, staging, _processes(names), parent=False):
+                return
+            _remove_staging(staging)
         _forget_ownership(storage, staging)
     except (OSError, RuntimeError, ValueError):
         pass

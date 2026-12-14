@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from .update_dialog import get_update_dialog, ask_update_install_preference, ask_update_handoff
 from shiboken6 import isValid
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QTextEdit,
     QSizePolicy,
-    QScrollBar,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -60,24 +60,21 @@ from openpiano.ui.combo_options import (
 )
 from openpiano.ui.modal_utils import (
     apply_dialog_button_cursors as apply_dialog_button_cursors_util,
-    clear_override_cursors as clear_override_cursors_util,
     message_box_stylesheet as message_box_stylesheet_util,
-    update_progress_stylesheet as update_progress_stylesheet_util,
 )
 from openpiano.ui.panel_drawer import PanelDrawerState
 from openpiano.ui.panel_sections import (
     add_labeled_slider_row,
-    configure_controls_row,
-    configure_settings_row,
-    create_section_card,
+    add_settings_field,
 )
 from openpiano.ui.piano_widget import PianoWidget
+from openpiano.ui.sheets_panel import SheetsPanel
 from openpiano.ui.spotlight_overlay import SpotlightOverlay
 from openpiano.ui.stats_bar import StatsBar
 from openpiano.ui.styled_controls import ChevronComboBox, RoundHandleSliderStyle, SquareCheckBoxStyle
 from openpiano.ui.theme_icons import build_theme_icon
 from openpiano.ui.footer import (
-    FooterButton, add_version_to_header, build_footer_icon, build_footer_stylesheet, describe_footer_button,
+    FooterButton, build_footer_icon, build_footer_stylesheet, describe_footer_button,
 )
 from openpiano.ui.tutorial_overlay import TutorialOverlay
 
@@ -173,6 +170,8 @@ class MainWindow(QMainWindow):
         self._stats_visible = True
         self._theme_mode = "dark"
         self._tutorial_mode = False
+        self._pre_tutorial_settings_page = 0
+        self._pre_tutorial_scroll: tuple[int, int] | None = None
         self._tutorial_target_widget: QWidget | None = None
         self._recording_active = False
         self._recording_has_take = False
@@ -231,6 +230,13 @@ class MainWindow(QMainWindow):
         self.piano_widget = PianoWidget(self.theme, root)
         outer.addWidget(self.piano_widget, 0, Qt.AlignHCenter)
 
+        self.sheets = SheetsPanel(root)
+        outer.addWidget(self.sheets)
+        self.sheets.hide()
+        self.sheets.pianoFocusRequested.connect(lambda: self.piano_widget.setFocus(Qt.OtherFocusReason))
+        self.sheets.grip.dragged.connect(self._resize_sheets)
+        self.sheets.readingHeightChanged.connect(self._schedule_layout_refresh)
+
         self.stats_bar = StatsBar(self.theme, root)
         outer.addWidget(self.stats_bar)
 
@@ -246,21 +252,11 @@ class MainWindow(QMainWindow):
 
         self._build_controls_panel()
 
-        self.panel_divider = QFrame(root)
-        self.panel_divider.setObjectName("panelDivider")
-        self.panel_divider.setFixedHeight(1)
-        self.panel_divider.setVisible(False)
-        outer.addWidget(self.panel_divider)
-
-        self.settings_scroll = QScrollArea(root)
-        self.settings_scroll.setObjectName("settingsScroll")
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.settings_scroll.setFrameShape(QFrame.NoFrame)
-        self.settings_scroll.setVisible(False)
-        self.settings_scroll.setFixedHeight(236)
-        outer.addWidget(self.settings_scroll)
+        self.settings_panel = QFrame(root)
+        self.settings_panel.setObjectName("settingsPanel")
+        self.settings_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.settings_panel.hide()
+        outer.addWidget(self.settings_panel)
 
         self._build_settings_panel()
         self._build_footer(outer)
@@ -277,20 +273,52 @@ class MainWindow(QMainWindow):
         self._position_recording_indicator()
 
     def _build_settings_panel(self) -> None:
-        self.settings_body = QWidget(self.settings_scroll)
-        self.settings_body.setObjectName("settingsBody")
-        self.settings_scroll.setWidget(self.settings_body)
-
-        layout = QVBoxLayout(self.settings_body)
+        layout = QHBoxLayout(self.settings_panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(0)
+        self.settings_navigation = QVBoxLayout()
+        layout.addLayout(self.settings_navigation)
+        category_holder = QFrame(self.settings_panel)
+        category_holder.setObjectName("settingsCategoryGroup")
+        category_holder.setCursor(Qt.PointingHandCursor)
+        category_layout = QVBoxLayout(category_holder)
+        category_layout.setContentsMargins(2, 2, 2, 2)
+        category_layout.setSpacing(0)
+        self.settings_navigation.addWidget(category_holder)
+        divider = QFrame(self.settings_panel)
+        divider.setObjectName("settingsDivider")
+        divider.setFixedWidth(1)
+        layout.addWidget(divider)
+        self.settings_pages = QStackedWidget(self.settings_panel)
+        layout.addWidget(self.settings_pages, 1)
+        self.settings_categories = QButtonGroup(self.settings_panel)
+        self.settings_categories.idClicked.connect(self._select_settings_page)
 
-        self.sound_card, sound_layout = self._create_section_card("Sound", self.settings_body)
-        layout.addWidget(self.sound_card)
+        def add_page(title: str) -> tuple[QWidget, QGridLayout]:
+            page = QWidget(self.settings_pages)
+            page.setAccessibleName(title)
+            index = self.settings_pages.addWidget(page)
+            button = QPushButton(title, category_holder)
+            button.setObjectName("settingsCategory")
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            button.setCheckable(True)
+            self.settings_categories.addButton(button, index)
+            button.setChecked(index == 0)
+            category_layout.addWidget(button)
+            page_layout = QGridLayout(page)
+            page_layout.setColumnStretch(1, 1)
+            page_layout.setAlignment(Qt.AlignTop)
+            return page, page_layout
 
-        self.volume_slider, self.volume_value = self._add_labeled_slider_row(
+        self.sound_card, sound_layout = add_page("Sound")
+        self.keyboard_card, keyboard_layout = add_page("Keyboard")
+        self.interface_card, interface_layout = add_page("Appearance")
+        self.general_page, general_layout = add_page("General")
+
+        self.volume_slider, self.volume_value = add_labeled_slider_row(
             self.sound_card,
             sound_layout,
+            row=0, column=0,
             label_text="Volume",
             slider_object_name="volumeSlider",
             slider_range=(0, round(MASTER_VOLUME_MAX * 100)),
@@ -299,21 +327,12 @@ class MainWindow(QMainWindow):
             on_value_changed=self._on_volume_value_changed,
         )
         self.volume_slider.setToolTip(
-            "100% is the normal playing level. Higher levels add boost; excessive peaks are limited."
+            "Go above 100% to boost the volume."
         )
-        self.velocity_slider, self.velocity_value = self._add_labeled_slider_row(
+        self.transpose_slider, self.transpose_value = add_labeled_slider_row(
             self.sound_card,
             sound_layout,
-            label_text="Velocity",
-            slider_object_name="velocitySlider",
-            slider_range=(1, 127),
-            slider_value=100,
-            value_text="100",
-            on_value_changed=self._on_velocity_value_changed,
-        )
-        self.transpose_slider, self.transpose_value = self._add_labeled_slider_row(
-            self.sound_card,
-            sound_layout,
+            row=0, column=2,
             label_text="Transpose",
             slider_object_name="transposeSlider",
             slider_range=(-21, 21),
@@ -321,20 +340,33 @@ class MainWindow(QMainWindow):
             value_text="+0",
             on_value_changed=self._on_transpose_value_changed,
         )
-        self.sustain_slider, self.sustain_value = self._add_labeled_slider_row(
+        self.velocity_slider, self.velocity_value = add_labeled_slider_row(
             self.sound_card,
             sound_layout,
-            label_text="Sustain %",
+            row=1, column=0,
+            label_text="Velocity",
+            slider_object_name="velocitySlider",
+            slider_range=(1, 127),
+            slider_value=100,
+            value_text="100",
+            on_value_changed=self._on_velocity_value_changed,
+        )
+        self.sustain_slider, self.sustain_value = add_labeled_slider_row(
+            self.sound_card,
+            sound_layout,
+            row=1, column=2,
+            label_text="Sustain",
             slider_object_name="sustainSlider",
             slider_range=(0, 100),
             slider_value=100,
             value_text="100%",
             on_value_changed=self._on_sustain_percent_changed,
         )
-        self.sustain_fade_slider, self.sustain_fade_value = self._add_labeled_slider_row(
+        self.sustain_fade_slider, self.sustain_fade_value = add_labeled_slider_row(
             self.sound_card,
             sound_layout,
-            label_text="Sustain Fade",
+            row=2, column=0,
+            label_text="Sustain fade",
             slider_object_name="sustainFadeSlider",
             slider_range=(0, 100),
             slider_value=0,
@@ -342,79 +374,55 @@ class MainWindow(QMainWindow):
             on_value_changed=self._on_sustain_fade_changed,
         )
 
-        self.keyboard_card, keyboard_layout = self._create_section_card("Keyboard", self.settings_body)
-        layout.addWidget(self.keyboard_card)
+        def choices(parent, labels):
+            holder = QFrame(parent)
+            holder.setObjectName("modeHolder")
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(2, 2, 2, 2)
+            row.setSpacing(2)
+            group = QButtonGroup(holder)
+            for index, label in enumerate(labels):
+                button = QPushButton(label, holder)
+                button.setObjectName("modeButton")
+                button.setCheckable(True)
+                row.addWidget(button)
+                group.addButton(button, index)
+            return holder, group
 
-        mode_row = QHBoxLayout()
-        self._configure_settings_row(mode_row)
-        mode_label = QLabel("Mode", self.keyboard_card)
-        mode_label.setObjectName("settingLabel")
-        mode_holder = QFrame(self.keyboard_card)
-        mode_holder.setObjectName("modeHolder")
-        mode_holder_layout = QHBoxLayout(mode_holder)
-        mode_holder_layout.setContentsMargins(2, 2, 2, 2)
-        mode_holder_layout.setSpacing(2)
-        self.mode_group = QButtonGroup(self.keyboard_card)
-        self.mode_group.setExclusive(True)
-        self.mode_61_btn = QPushButton("61 Keys", mode_holder)
-        self.mode_88_btn = QPushButton("88 Keys", mode_holder)
-        for button, mode in ((self.mode_61_btn, "61"), (self.mode_88_btn, "88")):
-            button.setObjectName("modeButton")
-            button.setCheckable(True)
-            mode_holder_layout.addWidget(button)
-            self.mode_group.addButton(button)
-            button.clicked.connect(lambda checked, m=mode: self._on_mode_clicked(checked, m))
-        mode_row.addWidget(mode_label)
-        mode_row.addWidget(mode_holder, 1)
-        keyboard_layout.addLayout(mode_row)
-        keyboard_layout.addSpacing(self._sp(2))
+        mode_holder, self.mode_group = choices(self.keyboard_card, ("61 keys", "88 keys"))
+        self.mode_61_btn = self.mode_group.button(0)
+        self.mode_88_btn = self.mode_group.button(1)
+        self.mode_61_btn.clicked.connect(lambda checked: self._on_mode_clicked(checked, "61"))
+        self.mode_88_btn.clicked.connect(lambda checked: self._on_mode_clicked(checked, "88"))
+        add_settings_field(keyboard_layout, 0, 0, "Piano range", mode_holder)
 
-        sustain_mode_row = QHBoxLayout()
-        self._configure_settings_row(sustain_mode_row)
-        sustain_mode_row.setContentsMargins(6, self._sp(1), 6, self._sp(1))
-        self.hold_space_sustain_checkbox = QCheckBox("Hold Space for sustain", self.keyboard_card)
-        self.hold_space_sustain_checkbox.setObjectName("settingCheckbox")
-        self.hold_space_sustain_checkbox.setChecked(False)
-        self.hold_space_sustain_checkbox.toggled.connect(self.holdSpaceSustainChanged.emit)
-        sustain_mode_row.addWidget(self.hold_space_sustain_checkbox)
-        sustain_mode_row.addStretch(1)
-        keyboard_layout.addLayout(sustain_mode_row)
+        sustain_holder, self.sustain_mode_group = choices(self.keyboard_card, ("Sustain off", "Sustain on"))
+        self.sustain_mode_group.button(0).setAccessibleName("Turn sustain off while holding Space")
+        self.sustain_mode_group.button(1).setAccessibleName("Turn sustain on while holding Space")
+        self.set_hold_space_sustain_mode(False)
+        self.sustain_mode_group.idClicked.connect(lambda mode: self.holdSpaceSustainChanged.emit(bool(mode)))
+        add_settings_field(keyboard_layout, 3, 0, "While holding Space", sustain_holder)
 
-        key_label_row = QHBoxLayout()
-        self._configure_settings_row(key_label_row)
-        key_label_row.setContentsMargins(6, self._sp(1), 6, self._sp(1))
-        self.show_key_labels_checkbox = QCheckBox("Keyboard key labels", self.keyboard_card)
+        self.show_key_labels_checkbox = QCheckBox("Computer keys", self.keyboard_card)
         self.show_key_labels_checkbox.setObjectName("settingCheckbox")
         self.show_key_labels_checkbox.setChecked(True)
         self.show_key_labels_checkbox.toggled.connect(self.showKeyLabelsChanged.emit)
-        key_label_row.addWidget(self.show_key_labels_checkbox)
-        key_label_row.addStretch(1)
-        keyboard_layout.addLayout(key_label_row)
-
-        note_label_row = QHBoxLayout()
-        self._configure_settings_row(note_label_row)
-        note_label_row.setContentsMargins(6, self._sp(1), 6, self._sp(1))
-        self.show_note_labels_checkbox = QCheckBox("Note labels", self.keyboard_card)
+        self.show_note_labels_checkbox = QCheckBox("Note names", self.keyboard_card)
         self.show_note_labels_checkbox.setObjectName("settingCheckbox")
         self.show_note_labels_checkbox.setChecked(False)
         self.show_note_labels_checkbox.toggled.connect(self.showNoteLabelsChanged.emit)
-        note_label_row.addWidget(self.show_note_labels_checkbox)
-        note_label_row.addStretch(1)
-        keyboard_layout.addLayout(note_label_row)
+        add_settings_field(keyboard_layout, 0, 1, "Key labels", self.show_key_labels_checkbox, self.show_note_labels_checkbox)
 
         self.keybind_row_widget = QWidget(self.keyboard_card)
         keybind_row = QHBoxLayout(self.keybind_row_widget)
-        self._configure_settings_row(keybind_row)
-        keybind_row.setContentsMargins(6, self._sp(3), 6, self._sp(1))
-        keybind_label = QLabel("Keybinds", self.keybind_row_widget)
-        keybind_label.setObjectName("settingLabel")
-        self.change_keybinds_button = QPushButton("Change Keybinds", self.keybind_row_widget)
+        keybind_row.setContentsMargins(0, 0, 0, 0)
+        self.change_keybinds_button = QPushButton("Change bindings", self.keybind_row_widget)
         self.change_keybinds_button.setObjectName("actionButton")
         self.change_keybinds_button.clicked.connect(self.changeKeybindsRequested.emit)
-        self.reset_keybinds_button = QPushButton("Reset Keybinds", self.keybind_row_widget)
+        self.reset_keybinds_button = QPushButton("Reset bindings", self.keybind_row_widget)
         self.reset_keybinds_button.setObjectName("actionButton")
         self.reset_keybinds_button.setToolTip(
-            "Restore all 61- and 88-key bindings to their defaults. Choose Save to apply or Discard to cancel."
+            "Choose Save to reset both the 61-key and 88-key layouts."
         )
         self.reset_keybinds_button.clicked.connect(self.resetKeybindsRequested.emit)
         self.save_keybinds_button = QPushButton("Save", self.keybind_row_widget)
@@ -425,36 +433,30 @@ class MainWindow(QMainWindow):
         self.discard_keybinds_button.setObjectName("actionButton")
         self.discard_keybinds_button.clicked.connect(self.discardKeybindsRequested.emit)
         self.discard_keybinds_button.setVisible(False)
-        keybind_row.addWidget(keybind_label)
         keybind_row.addWidget(self.change_keybinds_button)
         keybind_row.addWidget(self.save_keybinds_button)
         keybind_row.addWidget(self.discard_keybinds_button)
         keybind_row.addWidget(self.reset_keybinds_button)
-        keybind_row.addStretch(1)
-        keyboard_layout.addWidget(self.keybind_row_widget)
+        add_settings_field(keyboard_layout, 3, 1, "Key bindings", self.keybind_row_widget)
 
-        keybind_hint_row = QHBoxLayout()
-        self._configure_settings_row(keybind_hint_row)
-        keybind_hint_row.setContentsMargins(6, self._sp(0), 6, self._sp(3))
-        self.keybind_hint_label = QLabel("Customize keyboard and mouse bindings. Key labels follow your Windows keyboard layout.", self.keyboard_card)
+        self.keybind_hint_label = QLabel(self.keyboard_card)
         self.keybind_hint_label.setObjectName("settingHint")
         self.keybind_hint_label.setWordWrap(True)
         self.keybind_hint_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        keybind_hint_row.addWidget(self.keybind_hint_label, 1)
-        keyboard_layout.addLayout(keybind_hint_row)
+        keyboard_layout.addWidget(self.keybind_hint_label, keyboard_layout.rowCount(), 1)
+        self.keybind_hint_label.hide()
 
-        self.interface_card, interface_layout = self._create_section_card("Interface", self.settings_body)
-        layout.addWidget(self.interface_card)
-
-        self.ui_scale_slider, self.ui_scale_value = self._add_labeled_slider_row(
+        self.ui_scale_slider, self.ui_scale_value = add_labeled_slider_row(
             self.interface_card,
             interface_layout,
-            label_text="UI Size",
+            row=0, column=0,
+            label_text="Interface size",
             slider_object_name="uiScaleSlider",
             slider_range=(0, self._ui_scale_steps),
             slider_value=int(round((1.0 - UI_SCALE_MIN) / UI_SCALE_STEP)),
             value_text="100%",
             on_value_changed=self._on_ui_scale_value_changed,
+            label_above=True,
         )
         self.ui_scale_slider.setSingleStep(1)
         self.ui_scale_slider.setPageStep(1)
@@ -462,100 +464,92 @@ class MainWindow(QMainWindow):
         self.ui_scale_slider.sliderPressed.connect(self._on_ui_scale_slider_pressed)
         self.ui_scale_slider.sliderReleased.connect(self._on_ui_scale_slider_released)
 
-        piano_style_row = QHBoxLayout()
-        self._configure_settings_row(piano_style_row)
-        piano_style_label = QLabel("Piano Style", self.interface_card)
-        piano_style_label.setObjectName("settingLabel")
-        piano_style_holder = QFrame(self.interface_card)
-        piano_style_holder.setObjectName("modeHolder")
-        piano_style_holder_layout = QHBoxLayout(piano_style_holder)
-        piano_style_holder_layout.setContentsMargins(2, 2, 2, 2)
-        piano_style_holder_layout.setSpacing(2)
-        self.piano_style_group = QButtonGroup(self.interface_card)
-        self.piano_style_group.setExclusive(True)
+        piano_style_holder, self.piano_style_group = choices(self.interface_card, PIANO_STYLE_LABELS.values())
         self.piano_style_buttons: dict[str, QPushButton] = {}
-        for style, label in PIANO_STYLE_LABELS.items():
-            button = QPushButton(label, piano_style_holder)
-            button.setObjectName("modeButton")
-            button.setCheckable(True)
-            piano_style_holder_layout.addWidget(button)
-            self.piano_style_group.addButton(button)
+        for index, style in enumerate(PIANO_STYLE_LABELS):
+            button = self.piano_style_group.button(index)
             self.piano_style_buttons[style] = button
             button.clicked.connect(lambda checked, selected_style=style: self._on_piano_style_clicked(checked, selected_style))
-        piano_style_row.addWidget(piano_style_label)
-        piano_style_row.addWidget(piano_style_holder, 1)
-        interface_layout.addLayout(piano_style_row)
+        add_settings_field(interface_layout, 3, 0, "Piano style", piano_style_holder)
 
-        anim_row = QHBoxLayout()
-        self._configure_settings_row(anim_row)
-        anim_label = QLabel("Key backlight fade", self.interface_card)
-        anim_label.setObjectName("settingLabel")
         self.anim_speed_combo = ChevronComboBox(self.interface_card)
         self.anim_speed_combo.setObjectName("animCombo")
         for speed, label in ANIMATION_SPEED_LABELS.items():
             self.anim_speed_combo.addItem(label, userData=speed)
         self.anim_speed_combo.currentIndexChanged.connect(self._on_anim_index_changed)
-        anim_row.addWidget(anim_label)
-        anim_row.addWidget(self.anim_speed_combo, 1)
-        interface_layout.addLayout(anim_row)
+        add_settings_field(interface_layout, 0, 1, "Backlight fade", self.anim_speed_combo)
 
-        colors_row = QHBoxLayout()
-        self._configure_settings_row(colors_row)
-        colors_label = QLabel("Key Colors", self.interface_card)
-        colors_label.setObjectName("settingLabel")
-        colors_row.addWidget(colors_label)
         self.white_key_color_button = QPushButton("White", self.interface_card)
         self.white_key_color_button.setObjectName("colorButton")
         self.white_key_color_button.clicked.connect(lambda: self._on_key_color_clicked("white_key"))
-        colors_row.addWidget(self.white_key_color_button)
-        self.white_key_pressed_color_button = QPushButton("White Pressed", self.interface_card)
+        self.white_key_pressed_color_button = QPushButton("White pressed", self.interface_card)
         self.white_key_pressed_color_button.setObjectName("colorButton")
         self.white_key_pressed_color_button.clicked.connect(lambda: self._on_key_color_clicked("white_key_pressed"))
-        colors_row.addWidget(self.white_key_pressed_color_button)
         self.black_key_color_button = QPushButton("Black", self.interface_card)
         self.black_key_color_button.setObjectName("colorButton")
         self.black_key_color_button.clicked.connect(lambda: self._on_key_color_clicked("black_key"))
-        colors_row.addWidget(self.black_key_color_button)
-        self.black_key_pressed_color_button = QPushButton("Black Pressed", self.interface_card)
+        self.black_key_pressed_color_button = QPushButton("Black pressed", self.interface_card)
         self.black_key_pressed_color_button.setObjectName("colorButton")
         self.black_key_pressed_color_button.clicked.connect(lambda: self._on_key_color_clicked("black_key_pressed"))
-        colors_row.addWidget(self.black_key_pressed_color_button)
-        self.reset_key_colors_button = QPushButton("Reset Colors", self.interface_card)
+        self.reset_key_colors_button = QPushButton("Reset colors", self.interface_card)
         self.reset_key_colors_button.setObjectName("actionButton")
         self.reset_key_colors_button.clicked.connect(self._on_reset_key_colors_clicked)
-        colors_row.addWidget(self.reset_key_colors_button)
-        colors_row.addStretch(1)
-        interface_layout.addLayout(colors_row)
+        add_settings_field(
+            interface_layout, 3, 1, "Key colors", self.white_key_color_button, self.white_key_pressed_color_button,
+            self.black_key_color_button, self.black_key_pressed_color_button, self.reset_key_colors_button,
+        )
 
-        self.settings_updates_card, updates_layout = self._create_section_card("Updates", self.settings_body)
-        self.version_label = add_version_to_header(self.settings_updates_card, updates_layout, APP_VERSION)
-        layout.addWidget(self.settings_updates_card)
-        updates_row = QHBoxLayout()
-        self._configure_settings_row(updates_row)
-        self.auto_updates_checkbox = QCheckBox("Automatic updates", self.settings_updates_card)
-        self.auto_updates_checkbox.setObjectName("settingCheckbox")
-        self.auto_updates_checkbox.setChecked(True)
-        self.auto_updates_checkbox.toggled.connect(self.autoCheckUpdatesChanged.emit)
-        updates_row.addWidget(self.auto_updates_checkbox)
-        self.check_updates_button = QPushButton("Check for updates now", self.settings_updates_card)
+        self.sheet_autosave = QCheckBox("Save automatically", self.general_page)
+        self.sheet_autosave.setObjectName("settingCheckbox")
+        self.sheet_autosave.setAccessibleName("Save sheet drafts automatically")
+        self.sheet_autosave.toggled.connect(self.sheets.set_autosave)
+
+        self.check_updates_button = QPushButton("Check now", self.general_page)
         self.check_updates_button.setObjectName("actionButton")
         self.check_updates_button.clicked.connect(self.checkUpdatesNowRequested.emit)
-        updates_row.addWidget(self.check_updates_button)
-        updates_row.addStretch(1)
-        updates_layout.addLayout(updates_row)
+        self.auto_updates_checkbox = QCheckBox("Check automatically", self.general_page)
+        self.auto_updates_checkbox.setObjectName("settingCheckbox")
+        self.auto_updates_checkbox.setAccessibleName("Check for updates automatically")
+        self.auto_updates_checkbox.setChecked(True)
+        self.auto_updates_checkbox.toggled.connect(self.autoCheckUpdatesChanged.emit)
 
-        self.reset_defaults_button = QPushButton("Reset to Defaults", self.settings_body)
-        self.reset_defaults_button.setObjectName("resetButton")
-        self.reset_defaults_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.reset_defaults_button.clicked.connect(self._on_reset_defaults_clicked)
-        layout.addWidget(self.reset_defaults_button)
-        self.piano_download_button = QPushButton("Download Hi-Fi D-274 Piano (~400 MB)", self.settings_body)
+        self.piano_download_button = QPushButton("Download Hi-Fi D-274 Piano (~400 MB)", self.general_page)
         self.piano_download_button.setObjectName("actionButton")
-        self.piano_download_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.piano_download_button.clicked.connect(self.pianoDownloadRequested.emit)
-        layout.addWidget(self.piano_download_button)
+        self.piano_installed_label = QLabel("Hi-Fi D-274 installed", self.general_page)
+        self.piano_installed_label.setObjectName("settingLabel")
+        self.piano_installed_label.setToolTip("Choose Steinway D-274 Hi-Fi in the Instrument list.")
         self.set_piano_download_state(available=False)
-        layout.addStretch(1)
+        self.reset_defaults_button = QPushButton("Reset to defaults", self.general_page)
+        self.reset_defaults_button.setObjectName("actionButton")
+        self.reset_defaults_button.clicked.connect(self._on_reset_defaults_clicked)
+
+        general_layout.setColumnStretch(1, 0)
+        general_layout.setColumnStretch(3, 1)
+        for row, (title, control) in enumerate((
+            ("Sheet drafts", self.sheet_autosave),
+            ("Updates", self.check_updates_button),
+            ("Optional piano", self.piano_download_button),
+        )):
+            label = QLabel(title, self.general_page)
+            label.setObjectName("settingLabel")
+            label.setBuddy(control)
+            if control is self.check_updates_button:
+                label.setObjectName("updatesLabel")
+                self.version_label = QLabel(f"v{APP_VERSION}", self.general_page)
+                self.version_label.setObjectName("updatesLabel")
+                self.updates_heading = QHBoxLayout()
+                self.updates_heading.addWidget(label)
+                self.updates_heading.addWidget(self.version_label)
+                self.updates_heading.addStretch()
+                general_layout.addLayout(self.updates_heading, row, 0)
+            else:
+                general_layout.addWidget(label, row, 0)
+            span = 1 if control is self.check_updates_button else 2
+            general_layout.addWidget(control, row, 1, 1, span, Qt.AlignLeft | Qt.AlignVCenter)
+        general_layout.addWidget(self.piano_installed_label, 2, 1, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        general_layout.addWidget(self.auto_updates_checkbox, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        general_layout.addWidget(self.reset_defaults_button, 3, 0, 1, 3, Qt.AlignLeft | Qt.AlignVCenter)
         self._install_slider_styles()
         self._install_checkbox_styles()
 
@@ -570,12 +564,17 @@ class MainWindow(QMainWindow):
             "Hi-Fi D-274 Piano Installed" if installed else
             download_text if busy else "Download Hi-Fi D-274 Piano (~400 MB)"
         )
+        self.piano_installed_label.setAccessibleDescription(status)
+        self.piano_installed_label.setVisible(installed)
+        self.piano_download_button.setVisible(not installed)
         self.piano_download_button.setEnabled(available and not busy and not installed)
-        self.piano_download_button.setToolTip(
-            "Steinway D-274 Grand Piano SoundFont. Full stereo recordings with 16 velocity layers. "
-            "396 MB download; approximately 2.5 GB of decoded sample data."
-            if available or installed else "The Hi-Fi D-274 download will be available when the SoundFont is released."
-        )
+        if installed:
+            download_tip = "Choose Steinway D-274 Hi-Fi in the Instrument list."
+        elif not available:
+            download_tip = "This piano isn't available to download yet."
+        else:
+            download_tip = ""
+        self.piano_download_button.setToolTip(download_tip)
         self.piano_download_button.setAccessibleDescription(status)
 
     def _build_controls_panel(self) -> None:
@@ -598,9 +597,9 @@ class MainWindow(QMainWindow):
         grid.setContentsMargins(self._sp(6), self._sp(2), self._sp(6), self._sp(2))
         grid.setHorizontalSpacing(self._sp(8))
         grid.setVerticalSpacing(self._sp(8))
-        grid.setColumnStretch(1, 3)
-        grid.setColumnStretch(3, 1)
-        grid.setColumnStretch(5, 2)
+        grid.setColumnStretch(1, 5)
+        grid.setColumnStretch(3, 2)
+        grid.setColumnStretch(5, 3)
         self.controls_grid = grid
 
         instrument_label = QLabel("Instrument", self.controls_card)
@@ -608,7 +607,7 @@ class MainWindow(QMainWindow):
         instrument_label.setObjectName("settingLabel")
         self.instrument_combo = ChevronComboBox(self.controls_card)
         self.instrument_combo.setObjectName("instrumentCombo")
-        self.instrument_combo.currentIndexChanged.connect(self._on_instrument_index_changed)
+        self.instrument_combo.activated.connect(self._on_instrument_index_changed)
 
         bank_label = QLabel("Bank", self.controls_card)
         bank_label.setObjectName("settingLabel")
@@ -619,7 +618,6 @@ class MainWindow(QMainWindow):
         self.family_combo = ChevronComboBox(self.controls_card)
         self.family_combo.setObjectName("familyCombo")
         self.family_combo.setAccessibleName("Instrument bank")
-        self.family_combo.setToolTip("Browse DEFAULT's sounds by instrument family across all banks.")
         self.family_combo.currentIndexChanged.connect(self._on_family_index_changed)
         self.family_combo.hide()
 
@@ -633,7 +631,7 @@ class MainWindow(QMainWindow):
         midi_label.setObjectName("settingLabel")
         self.midi_input_combo = ChevronComboBox(self.controls_card)
         self.midi_input_combo.setObjectName("midiInputCombo")
-        self.midi_input_combo.currentIndexChanged.connect(self._on_midi_input_index_changed)
+        self.midi_input_combo.activated.connect(self._on_midi_input_index_changed)
         self.midi_input_combo.popupAboutToShow.connect(self.midiInputDropdownOpened.emit)
         self.midi_input_combo.popupClosed.connect(self._schedule_pending_midi_input_devices)
         self.recording_toggle_button = QPushButton("Start Recording", self.controls_card)
@@ -656,14 +654,11 @@ class MainWindow(QMainWindow):
         self.all_notes_off_button.setObjectName("actionButton")
         self.all_notes_off_button.clicked.connect(self.allNotesOffRequested.emit)
 
-        self.controls_actions = QWidget(self.controls_card)
-        actions_layout = QHBoxLayout(self.controls_actions)
-        actions_layout.setContentsMargins(0, 0, 0, 0)
-        actions_layout.setSpacing(self._sp(6))
-        actions_layout.addWidget(self.all_notes_off_button, 1)
-        actions_layout.addWidget(self.recording_toggle_button)
-        actions_layout.addWidget(self.recording_timer_label)
-        actions_layout.addWidget(self.save_recording_button)
+        self.recording_layout = QHBoxLayout()
+        self.recording_layout.setSpacing(self._sp(6))
+        self.recording_layout.addWidget(self.recording_toggle_button)
+        self.recording_layout.addWidget(self.recording_timer_label)
+        self.recording_layout.addWidget(self.save_recording_button)
 
         grid.addWidget(instrument_label, 0, 0)
         grid.addWidget(self.instrument_combo, 0, 1)
@@ -674,41 +669,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.preset_combo, 0, 5)
         grid.addWidget(midi_label, 1, 0)
         grid.addWidget(self.midi_input_combo, 1, 1)
-        grid.addWidget(self.controls_actions, 1, 2, 1, 4)
+        grid.addWidget(self.all_notes_off_button, 1, 2, 1, 2)
+        grid.addLayout(self.recording_layout, 1, 4, 1, 2)
 
         controls_layout.addLayout(grid)
-
-        self._controls_labels = [instrument_label, bank_label, preset_label, midi_label]
-
-    def _configure_settings_row(self, row: QHBoxLayout) -> None:
-        configure_settings_row(row, self._sp)
-
-    def _add_labeled_slider_row(
-        self,
-        parent: QWidget,
-        section_layout: QVBoxLayout,
-        *,
-        label_text: str,
-        slider_object_name: str,
-        slider_range: tuple[int, int],
-        slider_value: int,
-        value_text: str,
-        on_value_changed: Callable[[int], None],
-    ) -> tuple[QSlider, QLabel]:
-        return add_labeled_slider_row(
-            parent,
-            section_layout,
-            label_text=label_text,
-            slider_object_name=slider_object_name,
-            slider_range=slider_range,
-            slider_value=slider_value,
-            value_text=value_text,
-            on_value_changed=on_value_changed,
-            scale=self._sp,
-        )
-
-    def _configure_controls_row(self, row: QHBoxLayout) -> None:
-        configure_controls_row(row, self._sp)
 
     def _refresh_scaled_layout_metrics(self) -> None:
         if not self._effects_layout_active:
@@ -723,59 +687,67 @@ class MainWindow(QMainWindow):
         if isinstance(controls_outer, QVBoxLayout):
             controls_outer.setSpacing(self._sp(8))
 
-        settings_outer = self.settings_body.layout()
-        if isinstance(settings_outer, QVBoxLayout):
-            settings_outer.setSpacing(self._sp(8))
+        self.settings_navigation.setContentsMargins(self._sp(6), self._sp(8), self._sp(6), self._sp(8))
+        self.updates_heading.setSpacing(self._sp(6))
+        sound = self.sound_card.layout()
+        sound.setContentsMargins(self._sp(16), self._sp(10), self._sp(16), self._sp(10))
+        sound.setAlignment(Qt.AlignmentFlag(0))
+        sound.setColumnStretch(3, 1)
+        sound.setHorizontalSpacing(self._sp(12))
+        sound.setVerticalSpacing(self._sp(5))
+        for column in (0, 2):
+            sound.setColumnMinimumWidth(column, self._sp(96))
+        for row in range(sound.rowCount()):
+            sound.setRowMinimumHeight(row, self._sp(32))
+            sound.setRowStretch(row, 1)
+        for index in range(sound.count()):
+            fields = sound.itemAt(index).layout()
+            if fields is not None:
+                fields.setSpacing(self._sp(8))
 
-        for card, use_controls_row in (
-            (self.sound_card, False),
-            (self.keyboard_card, False),
-            (self.interface_card, False),
-            (self.settings_updates_card, False),
-            (self.controls_card, True),
-        ):
-            card_layout = card.layout()
-            if not isinstance(card_layout, QVBoxLayout):
-                continue
-            if use_controls_row:
-                card_layout.setContentsMargins(self._sp(6), self._sp(4), self._sp(6), self._sp(4))
-                card_layout.setSpacing(self._sp(4))
-            else:
-                card_layout.setContentsMargins(self._sp(8), self._sp(7), self._sp(8), self._sp(7))
-                if card is self.keyboard_card:
-                    card_layout.setSpacing(self._sp(4))
-                else:
-                    card_layout.setSpacing(self._sp(8))
-            for idx in range(card_layout.count()):
-                item = card_layout.itemAt(idx)
-                row = item.layout()
-                if not isinstance(row, QHBoxLayout):
-                    continue
-                if use_controls_row:
-                    self._configure_controls_row(row)
-                else:
-                    self._configure_settings_row(row)
+        general = self.general_page.layout()
+        general.setContentsMargins(self._sp(20), self._sp(10), self._sp(20), self._sp(10))
+        general.setHorizontalSpacing(self._sp(16))
+        general.setVerticalSpacing(self._sp(5))
+        general.setColumnMinimumWidth(0, self._sp(144))
+        for row in range(general.rowCount()):
+            general.setRowMinimumHeight(row, self._sp(30))
 
-        if hasattr(self, "controls_grid"):
-            self.controls_grid.setContentsMargins(self._sp(4), self._sp(1), self._sp(4), self._sp(1))
-            self.controls_grid.setHorizontalSpacing(self._sp(6))
-            self.controls_grid.setVerticalSpacing(self._sp(6))
+        for page in (self.keyboard_card, self.interface_card):
+            grid = page.layout()
+            grid.setContentsMargins(self._sp(20), self._sp(12), self._sp(20), self._sp(12))
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            grid.setHorizontalSpacing(self._sp(28))
+            grid.setVerticalSpacing(self._sp(4))
+            grid.setRowMinimumHeight(2, self._sp(14))
+            for row in (1, 4):
+                grid.setRowMinimumHeight(row, self._sp(34))
+                for column in (0, 1):
+                    fields = grid.itemAtPosition(row, column).layout()
+                    if fields is not None:
+                        fields.setSpacing(self._sp(12))
 
-        label_width = self._sp(84)
-        for label in getattr(self, "_controls_labels", []):
-            label.setMinimumWidth(label_width)
-            label.setMaximumWidth(label_width)
+        self.keybind_row_widget.layout().setSpacing(self._sp(12))
+        for holder in self.settings_pages.findChildren(QFrame, "modeHolder"):
+            holder.setMinimumWidth(self._sp(86) * holder.layout().count())
+        for slider in self._setting_sliders():
+            slider.setMaximumWidth(self._sp(440))
+        self.anim_speed_combo.setMinimumWidth(self._sp(200))
+        controls_layout = self.controls_card.layout()
+        controls_layout.setContentsMargins(self._sp(6), self._sp(4), self._sp(6), self._sp(4))
+        controls_layout.setSpacing(self._sp(4))
 
+        self.controls_grid.setContentsMargins(self._sp(4), self._sp(1), self._sp(4), self._sp(1))
+        self.controls_grid.setHorizontalSpacing(self._sp(6))
+        self.controls_grid.setVerticalSpacing(self._sp(6))
+        self.controls_grid.setColumnMinimumWidth(0, self._sp(80))
         self.instrument_combo.setMinimumWidth(self._sp(200))
         self.midi_input_combo.setMinimumWidth(self._sp(200))
-        named_bank = named_piano_bank(self._family_instrument_id) is not None
-        self.bank_combo.setMinimumWidth(self._sp(160 if self.bank_combo._loading or named_bank else 80))
-        self.family_combo.setMinimumWidth(self._sp(200))
-        self.preset_combo.setMinimumWidth(self._sp(220 if self._family_browsing else
-                                                 220 if named_bank else 160 if self.preset_combo._loading else 80))
-        all_notes_target_width = label_width + self.controls_grid.horizontalSpacing() + self.bank_combo.minimumWidth()
-        self.all_notes_off_button.setMinimumWidth(all_notes_target_width)
-        self.all_notes_off_button.setMaximumWidth(all_notes_target_width)
+        for combo in (self.bank_combo, self.family_combo):
+            combo.setMinimumWidth(self._sp(192))
+        self.preset_combo.setMinimumWidth(self._sp(220))
+        self.recording_layout.setSpacing(self.controls_grid.horizontalSpacing())
         self.recording_toggle_button.setMinimumWidth(self._sp(108))
         self.recording_timer_label.setMinimumWidth(self._sp(50))
         self.recording_timer_label.setMaximumWidth(self._sp(58))
@@ -800,10 +772,6 @@ class MainWindow(QMainWindow):
                 self.pin_toggle_button.setIconSize(QSize(icon_px, icon_px))
                 self._refresh_pin_toggle_icon()
             self._refresh_footer_action_icons(icon_px)
-        QTimer.singleShot(0, self, self._sync_all_notes_off_width)
-
-    def _create_section_card(self, title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
-        return create_section_card(title, parent)
 
     def _setting_sliders(self) -> tuple[QSlider, ...]:
         return (
@@ -872,6 +840,7 @@ class MainWindow(QMainWindow):
             )
             style.set_metrics(size=size, radius=radius)
         for checkbox in self.findChildren(QCheckBox):
+            checkbox.updateGeometry()
             checkbox.update()
 
     def _build_footer(self, outer: QVBoxLayout) -> None:
@@ -907,6 +876,11 @@ class MainWindow(QMainWindow):
         self.stats_toggle_button.setChecked(self._stats_visible)
         self.stats_toggle_button.clicked.connect(self._on_stats_toggle_clicked)
 
+        self.sheets_button = FooterButton("", self.footer_bar)
+        self.sheets_button.setObjectName("footerIcon")
+        self.sheets_button.setCheckable(True)
+        self.sheets_button.toggled.connect(self._toggle_sheets)
+
         self.controls_toggle_button = FooterButton("", self.footer_bar)
         self.controls_toggle_button.setObjectName("footerIcon")
         self.controls_toggle_button.setCheckable(True)
@@ -939,8 +913,9 @@ class MainWindow(QMainWindow):
             (self.theme_toggle_button, "Color theme", "Switch between light and dark mode"),
             (self.pin_toggle_button, "Keep window on top", "Pin or unpin this window"),
             (self.settings_toggle_button, "Settings", "Show or hide settings"),
-            (self.controls_toggle_button, "Controls", "Show controls"),
-            (self.stats_toggle_button, "Stats", "Hide stats"),
+            (self.controls_toggle_button, "Controls", "Show or hide instrument and recording controls"),
+            (self.stats_toggle_button, "Stats", "Show or hide playing stats"),
+            (self.sheets_button, "Sheets", "Show or hide sheets"),
             (self.website_button, "Official website", "Open the OpenPiano website in your browser"),
             (self.tutorial_button, "Tutorial", "Start the guided tutorial"),
             (self.donate_button, "Donate", "Support Justagwas with an optional donation in your browser"),
@@ -948,7 +923,7 @@ class MainWindow(QMainWindow):
             describe_footer_button(button, name, description)
         footer_buttons = (
             self.theme_toggle_button, self.pin_toggle_button, self.settings_toggle_button,
-            self.controls_toggle_button, self.stats_toggle_button,
+            self.controls_toggle_button, self.stats_toggle_button, self.sheets_button,
             self.website_button, self.tutorial_button, self.donate_button,
         )
         for previous, following in zip(footer_buttons, footer_buttons[1:]):
@@ -959,6 +934,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.settings_toggle_button, 0, Qt.AlignLeft)
         row.addWidget(self.controls_toggle_button, 0, Qt.AlignLeft)
         row.addWidget(self.stats_toggle_button, 0, Qt.AlignLeft)
+        row.addWidget(self.sheets_button, 0, Qt.AlignLeft)
         row.addStretch(1)
         row.addWidget(self.website_button, 0, Qt.AlignRight)
         row.addWidget(self.tutorial_button, 0, Qt.AlignRight)
@@ -978,6 +954,7 @@ class MainWindow(QMainWindow):
             (self.settings_toggle_button, "settings"),
             (self.controls_toggle_button, "controls"),
             (self.stats_toggle_button, "stats"),
+            (self.sheets_button, "sheets"),
             (self.website_button, "website"),
         ):
             button.setIconSize(QSize(size, size))
@@ -1062,7 +1039,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "pin_toggle_button"):
             return
         self.pin_toggle_button.setToolTip(
-            "Disable always on top" if pinned else "Keep window always on top"
+            "Stop keeping OpenPiano on top" if pinned else "Keep OpenPiano on top"
         )
 
     def _build_tutorial_overlay(self, parent: QWidget) -> None:
@@ -1081,9 +1058,8 @@ class MainWindow(QMainWindow):
 
     def _set_interaction_cursors(self) -> None:
         self.piano_widget.setFocusPolicy(Qt.StrongFocus)
-        for scroll_area in (self.settings_scroll, self.controls_scroll):
-            scroll_area.setFocusPolicy(Qt.NoFocus)
-            scroll_area.viewport().setFocusPolicy(Qt.NoFocus)
+        self.controls_scroll.setFocusPolicy(Qt.NoFocus)
+        self.controls_scroll.viewport().setFocusPolicy(Qt.NoFocus)
         for button in self.findChildren(QPushButton):
             self._set_widget_cursor(button)
             button.setFocusPolicy(Qt.TabFocus)
@@ -1138,9 +1114,6 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
-    def _is_settings_descendant(self, watched: object) -> bool:
-        return is_descendant_of(watched, self.settings_scroll)
-
     def _is_tutorial_descendant(self, watched: object) -> bool:
         overlay = getattr(self, "_tutorial_overlay", None)
         if overlay is None:
@@ -1171,19 +1144,6 @@ class MainWindow(QMainWindow):
     def _is_interactive_control(watched: object) -> bool:
         return isinstance(watched, (QPushButton, QComboBox, QSlider, QCheckBox, QAbstractItemView))
 
-    @staticmethod
-    def _scroll_area_by_wheel(scroll_area: QScrollArea, delta_y: int) -> None:
-        if delta_y == 0:
-            return
-        bar: QScrollBar = scroll_area.verticalScrollBar()
-        if bar.maximum() <= bar.minimum():
-            return
-        notches = int(delta_y / 120)
-        if notches == 0:
-            notches = 1 if delta_y > 0 else -1
-        amount = notches * bar.singleStep() * 3
-        bar.setValue(bar.value() - amount)
-
     def eventFilter(self, watched, event):                          
         event_type = event.type()
         in_window_scope = watched is self or is_descendant_of(watched, self)
@@ -1192,20 +1152,25 @@ class MainWindow(QMainWindow):
         if not in_window_scope and not popup_target:
             return super().eventFilter(watched, event)
 
-        if event_type in {
-            QEvent.EnabledChange,
-            QEvent.Show,
-            QEvent.Hide,
-            QEvent.Enter,
-            QEvent.HoverEnter,
-            QEvent.StyleChange,
-            QEvent.Polish,
-        }:
+        if watched is self._tutorial_target_widget and event_type in (QEvent.Move, QEvent.Resize):
+            self._sync_tutorial_overlay()
+
+        if (event_type == QEvent.MouseButtonPress and self.sheets.editing
+                and isinstance(watched, QWidget) and watched.window() is self
+                and not is_descendant_of(watched, self.sheets.editor.viewport())):
+            self.sheets.set_editing(False)
+
+        if event_type in {QEvent.EnabledChange, QEvent.Polish}:
             if (
                 isinstance(watched, QWidget)
                 and (self._is_interactive_control(watched) or self._wheel_allowed(watched))
             ):
                 self._set_widget_cursor(watched)
+
+        if self._tutorial_mode or self._keybind_edit_active:
+            modal = QApplication.activeModalWidget()
+            if modal is not None and is_descendant_of(watched, modal):
+                return super().eventFilter(watched, event)
 
         if self._tutorial_mode and not self._is_tutorial_descendant(watched):
             if event_type in {
@@ -1250,10 +1215,6 @@ class MainWindow(QMainWindow):
         if event_type == QEvent.Wheel:
             if wheel_popup_target:
                 return super().eventFilter(watched, event)
-            if self._is_settings_descendant(watched):
-                self._scroll_area_by_wheel(self.settings_scroll, event.angleDelta().y())
-                event.accept()
-                return True
             if self._is_interactive_control(watched):
                 event.accept()
                 return True
@@ -1274,19 +1235,6 @@ class MainWindow(QMainWindow):
             dot.raise_()
 
 
-    def _sync_all_notes_off_width(self) -> None:
-        if not hasattr(self, "controls_actions"):
-            return
-        if self.bank_combo.width() <= 0:
-            return
-        action_left = self.controls_actions.x()
-        bank_right = self.bank_combo.x() + self.bank_combo.width()
-        target_width = bank_right - action_left
-        if target_width < self._sp(96):
-            return
-        self.all_notes_off_button.setMinimumWidth(target_width)
-        self.all_notes_off_button.setMaximumWidth(target_width)
-
     def _apply_style(self) -> None:
         light_theme = QColor(self.theme.app_bg).lightnessF() > 0.6
         accent_foreground = "#FFFFFF"
@@ -1294,16 +1242,13 @@ class MainWindow(QMainWindow):
         popup_body_bg = self.theme.panel_bg if light_theme else self.theme.app_bg
         effects_backdrop = "#D9B4BA" if light_theme else self.theme.app_bg
         label_font = self._sp(11)
-        value_font = self._sp(11)
         stats_value_font = self._sp(12)
         card_title_font = self._sp(12)
         button_font = self._sp(10)
         footer_font = max(8, int(round(10.2 * self._ui_scale)))
         combo_height = self._sp(24)
         slider_min_h = max(16, self._sp(24))
-        self.settings_scroll.setFixedHeight(self._sp(236))
         self.controls_scroll.setFixedHeight(self._sp(90))
-        self.panel_divider.setFixedHeight(max(1, self._sp(1)))
         dot_size = max(12, self._sp(14))
         dot_radius = dot_size // 2
         self.recording_indicator.setFixedSize(dot_size, dot_size)
@@ -1343,39 +1288,42 @@ class MainWindow(QMainWindow):
                 color: {self.theme.text_primary};
                 font: 700 {stats_value_font}pt "Consolas";
             }}
-            #settingsScroll {{
-                background: {self.theme.app_bg};
-                border: none;
+            #settingsPanel {{
+                background: {self.theme.panel_bg};
+                border: 1px solid {self.theme.border};
+                border-radius: 8px;
             }}
+            #settingsDivider {{ background: {self.theme.border}; }}
+            QPushButton#settingsCategory {{
+                text-align: left;
+                padding: {self._sp(6)}px {self._sp(10)}px;
+                border: 1px solid transparent;
+                border-radius: {self._sp(5)}px;
+                color: {self.theme.text_secondary};
+                background: transparent;
+                font: 600 {button_font}pt "Segoe UI";
+            }}
+            QPushButton#settingsCategory:focus {{ border-color: {self.theme.accent}; }}
+            QPushButton#settingsCategory:checked:focus {{ border-color: {accent_foreground}; }}
             #controlsScroll {{
                 background: {self.theme.app_bg};
                 border: none;
             }}
-            QScrollArea#settingsScroll[effectsPopup="true"],
             QScrollArea#controlsScroll[effectsPopup="true"] {{
                 background: {self.theme.panel_bg};
                 border: 1px solid {self.theme.border};
                 border-radius: 8px;
             }}
-            QScrollArea#settingsScroll QWidget#qt_scrollarea_viewport {{
-                background: {self.theme.app_bg};
-                border: none;
-            }}
             QScrollArea#controlsScroll QWidget#qt_scrollarea_viewport {{
                 background: {self.theme.app_bg};
                 border: none;
             }}
-            QScrollArea#settingsScroll[effectsPopup="true"] QWidget#qt_scrollarea_viewport,
             QScrollArea#controlsScroll[effectsPopup="true"] QWidget#qt_scrollarea_viewport {{
                 background: {self.theme.panel_bg};
                 border: none;
             }}
-            QScrollArea#settingsScroll[effectsPopup="true"] #settingsBody,
             QScrollArea#controlsScroll[effectsPopup="true"] #controlsBody {{
                 background: {popup_body_bg};
-            }}
-            #settingsBody {{
-                background: {self.theme.app_bg};
             }}
             #controlsBody {{
                 background: {self.theme.app_bg};
@@ -1392,11 +1340,19 @@ class MainWindow(QMainWindow):
             #settingLabel {{
                 color: {self.theme.text_secondary};
                 font: 600 {label_font}pt "Segoe UI";
+            }}
+            #settingsPanel #settingLabel {{
+                font: 600 {button_font}pt "Segoe UI";
                 min-width: {self._sp(80)}px;
             }}
+            #updatesLabel {{
+                color: {self.theme.text_secondary};
+                font: 600 {button_font}pt "Segoe UI";
+            }}
+            #settingsPanel #modeButton, #settingsPanel #animCombo {{ font: 600 {button_font}pt "Segoe UI"; }}
             #settingValue {{
                 color: {self.theme.text_primary};
-                font: 600 {value_font}pt "Segoe UI";
+                font: 600 {button_font}pt "Consolas";
                 min-width: {self._sp(54)}px;
             }}
             #settingHint {{
@@ -1410,7 +1366,7 @@ class MainWindow(QMainWindow):
                 padding: {self._sp(2)}px 0 {self._sp(2)}px 0;
                 margin: 0;
             }}
-            #modeHolder {{
+            #modeHolder, #settingsCategoryGroup {{
                 background: {self.theme.app_bg};
                 border: 1px solid {self.theme.border};
                 border-radius: 8px;
@@ -1423,33 +1379,37 @@ class MainWindow(QMainWindow):
                 padding: {self._sp(4)}px {self._sp(11)}px;
                 font: 600 {self._sp(11)}pt "Segoe UI";
             }}
-            #modeButton:hover {{
+            #modeButton:hover, QPushButton#settingsCategory:hover {{
                 color: {self.theme.text_primary};
                 background: {self.theme.panel_bg};
             }}
-            #modeButton:checked {{
+            #modeButton:checked, QPushButton#settingsCategory:checked {{
                 color: {accent_foreground};
                 background: {self.theme.accent};
             }}
-            #instrumentCombo, #bankCombo, #familyCombo, #presetCombo, #animCombo, #midiInputCombo {{
+            #instrumentCombo, #bankCombo, #familyCombo, #presetCombo, #animCombo, #midiInputCombo, #sheetFileCombo {{
                 background: {self.theme.app_bg};
                 color: {self.theme.text_primary};
                 border: 1px solid {self.theme.border};
                 border-radius: 6px;
                 padding: {self._sp(2)}px {self._sp(7)}px;
-                padding-right: {self._sp(32)}px;
+                padding-right: {self._sp(26)}px;
                 font: 600 {label_font}pt "Segoe UI";
                 min-height: {combo_height}px;
+            }}
+            #controlsBody QComboBox {{
+                padding-right: {self._sp(6)}px;
             }}
             #instrumentCombo::drop-down,
             #bankCombo::drop-down,
             #familyCombo::drop-down,
             #presetCombo::drop-down,
             #animCombo::drop-down,
+            #sheetFileCombo::drop-down,
             #midiInputCombo::drop-down {{
                 subcontrol-origin: padding;
                 subcontrol-position: top right;
-                width: {self._sp(30)}px;
+                width: {self._sp(24)}px;
                 border: none;
                 border-left: 1px solid {self.theme.border};
                 border-top-right-radius: 6px;
@@ -1461,6 +1421,7 @@ class MainWindow(QMainWindow):
             #familyCombo::down-arrow,
             #presetCombo::down-arrow,
             #animCombo::down-arrow,
+            #sheetFileCombo::down-arrow,
             #midiInputCombo::down-arrow {{
                 image: none;
                 width: 0px;
@@ -1475,13 +1436,14 @@ class MainWindow(QMainWindow):
             #familyCombo QAbstractItemView,
             #presetCombo QAbstractItemView,
             #animCombo QAbstractItemView,
+            #sheetFileCombo QAbstractItemView,
             #midiInputCombo QAbstractItemView {{
                 background: {self.theme.panel_bg};
                 color: {self.theme.text_primary};
                 border: 1px solid {self.theme.border};
                 selection-background-color: {self.theme.accent};
                 selection-color: {accent_foreground};
-                font: 600 {label_font}pt "Segoe UI";
+                font: 700 {button_font}pt "Segoe UI";
             }}
             #volumeSlider,
             #velocitySlider,
@@ -1492,23 +1454,13 @@ class MainWindow(QMainWindow):
                 min-height: {slider_min_h}px;
                 background: transparent;
             }}
-            #colorButton, #actionButton, #resetButton {{
+            #colorButton, #actionButton {{
                 background: {self.theme.panel_bg};
                 color: {self.theme.text_primary};
                 border: 1px solid {self.theme.border};
                 border-radius: 6px;
                 padding: {self._sp(4)}px {self._sp(8)}px;
                 font: 600 {button_font}pt "Segoe UI";
-            }}
-            #colorButton {{
-                min-height: {self._sp(26)}px;
-                padding: {self._sp(3)}px {self._sp(8)}px;
-                font: 600 {self._sp(10)}pt "Segoe UI";
-            }}
-            #resetButton {{
-                min-height: {self._sp(32)}px;
-                padding: {self._sp(5)}px {self._sp(10)}px;
-                font: 700 {self._sp(11)}pt "Segoe UI";
             }}
             #recordingTimer {{
                 background: {self.theme.app_bg};
@@ -1518,7 +1470,7 @@ class MainWindow(QMainWindow):
                 padding: {self._sp(4)}px {self._sp(7)}px;
                 font: 700 {self._sp(10)}pt "Consolas";
             }}
-            #colorButton:hover, #actionButton:hover, #resetButton:hover {{
+            #colorButton:hover, #actionButton:hover {{
                 background: {self.theme.accent};
                 color: {accent_foreground};
             }}
@@ -1532,10 +1484,6 @@ class MainWindow(QMainWindow):
                 border: none;
             }}
             #footerDivider {{
-                background: {self.theme.border};
-                border: none;
-            }}
-            #panelDivider {{
                 background: {self.theme.border};
                 border: none;
             }}
@@ -1578,12 +1526,13 @@ class MainWindow(QMainWindow):
             }}
             """
         style_sheet += build_footer_stylesheet(self.theme, self._ui_scale, "light" if light_theme else "dark", frame_name="footerBar")
+        self._refresh_checkbox_style_colors()
         if style_sheet != self._last_stylesheet:
             self._last_stylesheet = style_sheet
             self.setStyleSheet(style_sheet)
+        self.sheets.style_for(self.theme, self._ui_scale)
         self._refresh_key_color_buttons()
         self._refresh_slider_style_colors()
-        self._refresh_checkbox_style_colors()
         hover = QColor(self.theme.border)
         hover = hover.darker(108) if light_theme else hover.lighter(128)
         for combo in self.findChildren(ChevronComboBox):
@@ -1620,35 +1569,34 @@ class MainWindow(QMainWindow):
             normal_widgets = (
                 self.stats_bar,
                 self.controls_scroll,
-                self.panel_divider,
-                self.settings_scroll,
+                self.settings_panel,
             )
             self._outer_layout.removeWidget(self.footer_bar)
             for widget in normal_widgets:
                 self._outer_layout.removeWidget(widget)
-            for index, widget in enumerate(normal_widgets, start=1):
+            for index, widget in enumerate(normal_widgets, start=2):
                 self._outer_layout.insertWidget(index, widget)
             self._outer_layout.addWidget(self.footer_bar, 0)
             self._effects_panels_detached = False
             self.stats_bar.setProperty("effectsPopup", False)
             self.controls_scroll.setProperty("effectsPopup", False)
-            self.settings_scroll.setProperty("effectsPopup", False)
+            self.settings_panel.setProperty("effectsPopup", False)
             self._refresh_effects_popup_polish()
             self.footer_bar.show()
             return
 
         if self._effects_panels_detached:
             return
-        for widget in (self.stats_bar, self.controls_scroll, self.panel_divider, self.settings_scroll):
+        for widget in (self.stats_bar, self.controls_scroll, self.settings_panel):
             self._outer_layout.removeWidget(widget)
         self._effects_panels_detached = True
         self.stats_bar.setProperty("effectsPopup", True)
         self.controls_scroll.setProperty("effectsPopup", True)
-        self.settings_scroll.setProperty("effectsPopup", True)
+        self.settings_panel.setProperty("effectsPopup", True)
         self._refresh_effects_popup_polish()
 
     def _refresh_effects_popup_polish(self) -> None:
-        for widget in (self.stats_bar, self.controls_scroll, self.settings_scroll):
+        for widget in (self.stats_bar, self.controls_scroll, self.settings_panel):
             widget.style().unpolish(widget)
             widget.style().polish(widget)
             widget.update()
@@ -1674,8 +1622,6 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(0, 0)
         self.setMaximumSize(maximum, maximum)
         was_visible = self.isVisible()
-        if self.isFullScreen():
-            self.showNormal()
         flags = self._effects_previous_window_flags
         self._effects_previous_window_flags = None
         if flags is None:
@@ -1685,12 +1631,29 @@ class MainWindow(QMainWindow):
         else:
             self.setWindowFlags(flags)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self._window_pinned)
-        if was_visible and not self.isVisible():
-            self.show()
+        if was_visible:
+            self.showNormal()
+        elif self.isFullScreen():
+            self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
         self._apply_windows_borderless_frame(False)
         previous = self._effects_previous_geometry
         self._effects_previous_geometry = None
         return previous
+
+    def _effects_panels(self) -> list[tuple[QWidget, int]]:
+        panels = []
+        if self._controls_visible:
+            panels.append((self.controls_scroll, self.controls_scroll.height()))
+        if self._stats_visible:
+            panels.append((self.stats_bar, max(self._sp(56), self.stats_bar.sizeHint().height())))
+        if self._settings_visible:
+            panels.append((self.settings_panel, self.settings_panel.sizeHint().height()))
+        return panels
+
+    def _effects_overlay_height(self, panels: list[tuple[QWidget, int]]) -> int:
+        if not panels:
+            return 0
+        return self._sp(14) + sum(height + self._sp(10) for _, height in panels)
 
     def _position_effects_overlays(self) -> None:
         if not self._effects_layout_active:
@@ -1702,33 +1665,18 @@ class MainWindow(QMainWindow):
         gap = self._sp(10)
         width = max(1, min(root.width() - (margin * 2), self._sp(980)))
         x = max(margin, int((root.width() - width) / 2))
-        piano_key_top = self.piano_widget.y() + self.piano_widget.key_top_y()
-        footer_top = self.footer_bar.y() if self.footer_bar.y() > 0 else root.height()
-        bottom_anchor = min(footer_top - gap, piano_key_top - gap)
-        y = max(margin, bottom_anchor)
-        for widget, visible in (
-            (self.controls_scroll, self._controls_visible),
-            (self.stats_bar, self._stats_visible),
-            (self.settings_scroll, self._settings_visible),
-        ):
-            if visible:
-                widget.show()
-                if widget is self.controls_scroll:
-                    desired_height = self._sp(90)
-                elif widget is self.settings_scroll:
-                    desired_height = self._sp(236)
-                else:
-                    desired_height = max(self._sp(56), widget.sizeHint().height())
-                available_height = max(self._sp(42), y - margin)
-                height = min(desired_height, available_height)
-                y -= height
-                widget.setGeometry(x, max(margin, y), width, height)
-                widget.raise_()
-                y -= gap
-            else:
-                widget.hide()
+        panels = self._effects_panels()
+        self.piano_widget.set_effects_overlay_height(self._effects_overlay_height(panels))
+        y = self.piano_widget.y() + self.piano_widget.key_top_y()
+        for widget, height in panels:
+            y -= gap + height
+            widget.setGeometry(x, y, width, height)
+            widget.raise_()
         self.footer_bar.raise_()
         self.recording_indicator.raise_()
+        if self._keybind_edit_active:
+            self._sync_keybind_overlay()
+            self._keybind_overlay.raise_()
         if self._tutorial_mode:
             self._sync_tutorial_overlay()
 
@@ -1745,8 +1693,7 @@ class MainWindow(QMainWindow):
         self._set_effects_panels_attached(True)
         self.stats_bar.setVisible(self._stats_visible)
         self.controls_scroll.setVisible(self._controls_visible)
-        self.settings_scroll.setVisible(self._settings_visible)
-        self._update_panel_divider_visibility()
+        self.settings_panel.setVisible(self._settings_visible)
         self.footer_bar.show()
         self._outer_layout.invalidate()
         root.updateGeometry()
@@ -1788,7 +1735,6 @@ class MainWindow(QMainWindow):
         if target:
             self._set_effects_panels_attached(False)
             self.stats_bar.setVisible(self._stats_visible)
-            self.panel_divider.setVisible(False)
             self._outer_layout.setContentsMargins(0, 0, 0, 0)
             self._outer_layout.setSpacing(0)
             self._outer_layout.setAlignment(self.piano_widget, Qt.AlignmentFlag(0))
@@ -1810,30 +1756,100 @@ class MainWindow(QMainWindow):
         self._outer_layout.invalidate()
         self._schedule_normal_layout_restoration(previous_geometry)
 
+    def _toggle_sheets(self, visible: bool) -> None:
+        if not visible:
+            self.sheets.stop_scroll()
+            if self.sheets.editing:
+                self.sheets.set_editing(False)
+        self.sheets.setVisible(visible)
+        self.refresh_fixed_size()
+        if visible and not self._tutorial_mode:
+            self._restore_sheet_scroll()
+        self.piano_widget.setFocus(Qt.OtherFocusReason)
+
+    def _restore_sheet_scroll(self) -> None:
+        if self._pre_tutorial_scroll is None or self.sheets.isHidden():
+            return
+        x, y = self._pre_tutorial_scroll
+        self._pre_tutorial_scroll = None
+        self.sheets.view.horizontalScrollBar().setValue(x)
+        self.sheets.view.verticalScrollBar().setValue(y)
+
+    def _available_client_height(self, screen: QRect) -> int:
+        frame = max(24, self.frameGeometry().height() - self.height() + 8)
+        return max(1, screen.height() - frame)
+
+    def _sheet_height_limit(self) -> int:
+        screen = self._available_geometry_for_window()
+        minimum = self.sheets.minimum_reading_height()
+        if self._effects_layout_active:
+            reserved = (self.footer_bar.sizeHint().height() + self.piano_widget.minimumSizeHint().height()
+                        + self._effects_overlay_height(self._effects_panels()))
+            available = self.centralWidget().height() - reserved
+            return max(minimum, min(screen.height() // 2, available))
+        self._outer_layout.activate()
+        sheet_item = self._outer_layout.itemAt(self._outer_layout.indexOf(self.sheets))
+        other = self.sizeHint().height() - sheet_item.sizeHint().height()
+        return max(minimum, self._available_client_height(screen) - other)
+
+    def _resize_sheets(self, height: int) -> None:
+        height = min(max(self.sheets.minimum_reading_height(), height), self._sheet_height_limit())
+        previous = self.sheets.height()
+        top = self.y()
+        self.sheets.preferred_height = round(height / self._ui_scale)
+        self.refresh_fixed_size()
+        if not self._effects_layout_active:
+            screen = self._available_geometry_for_window()
+            self.move(self.x(), max(screen.top(), top + previous - self.sheets.height()))
+        self.sheets.preferencesChanged.emit()
+
+    def _fit_normal_height(self, height: int) -> int:
+        screen = self._available_geometry_for_window()
+        if self._ui_scale > UI_SCALE_MIN or screen.isEmpty():
+            return height
+        available = self._available_client_height(screen)
+        if height <= available:
+            return height
+        self._outer_layout.setSpacing(self._sp(4))
+        self._outer_layout.activate()
+        if self.minimumSizeHint().height() > available:
+            self._outer_layout.setSpacing(0)
+            self._outer_layout.setContentsMargins(14, 0, 14, 0)
+            self._outer_layout.activate()
+        return max(self.minimumSizeHint().height(), min(available, self.sizeHint().height()))
+
     def refresh_fixed_size(self) -> None:
+        if not self._effects_layout_active and self._outer_layout.spacing() != 10:
+            self._outer_layout.setSpacing(10)
+            self._outer_layout.setContentsMargins(14, 14, 14, self._sp(6))
+        if not self.sheets.isHidden():
+            height = max(self.sheets.minimum_reading_height(), self._sp(self.sheets.preferred_height))
+            self.sheets.setFixedHeight(min(height, self._sheet_height_limit()))
         if self._effects_layout_active:
             self.centralWidget().layout().activate()
             if self.isVisible():
                 self._fit_to_available_screen()
             self._position_recording_indicator()
-            QTimer.singleShot(0, self, self._sync_all_notes_off_width)
             self._sync_tutorial_overlay()
-            self._sync_keybind_overlay()
             self._position_effects_overlays()
             return
         self.centralWidget().layout().activate()
         self.adjustSize()
         target_size = self.sizeHint()
-        named_bank = named_piano_bank(str(self.instrument_combo.currentData(Qt.UserRole) or "")) is not None
-        if (self._family_browsing or named_bank) and self._controls_visible:
+        target_size.setHeight(self._fit_normal_height(target_size.height()))
+        if self._controls_visible:
             margins = self.centralWidget().layout().contentsMargins()
             controls_width = self.controls_body.minimumSizeHint().width()
             target_size.setWidth(max(target_size.width(), controls_width + margins.left() + margins.right()))
         self.setFixedSize(target_size)
         if self.isVisible():
             self._fit_to_available_screen()
+            if not self.sheets.isHidden() or self._outer_layout.spacing() < 10:
+                screen = self._available_geometry_for_window()
+                overflow = self.frameGeometry().bottom() - screen.bottom()
+                if overflow > 0:
+                    self.move(self.x(), max(screen.top(), self.y() - overflow))
         self._position_recording_indicator()
-        QTimer.singleShot(0, self, self._sync_all_notes_off_width)
         self._sync_tutorial_overlay()
         self._sync_keybind_overlay()
 
@@ -1875,9 +1891,8 @@ class MainWindow(QMainWindow):
             return
         frame = self.frameGeometry()
         width_margin = max(24, frame.width() - self.width() + 8)
-        height_margin = max(24, frame.height() - self.height() + 8)
         max_width = max(1, available.width() - width_margin)
-        max_height = max(1, available.height() - height_margin)
+        max_height = self._available_client_height(available)
         initial_scale = self._ui_scale
         self._fitting_to_screen = True
         try:
@@ -1895,7 +1910,7 @@ class MainWindow(QMainWindow):
                     self._ui_scale - UI_SCALE_STEP)), 2)
                 self.set_ui_scale(fitted_scale)
                 self.refresh_fixed_size()
-            if abs(self._ui_scale - initial_scale) >= 0.001:
+            if not self._tutorial_mode and abs(self._ui_scale - initial_scale) >= 0.001:
                 self.uiScaleChanged.emit(self._ui_scale)
         finally:
             self._fitting_to_screen = False
@@ -1950,8 +1965,9 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:                          
         super().resizeEvent(event)
+        if self._effects_layout_active and not self.sheets.isHidden():
+            self._schedule_layout_refresh()
         self._position_recording_indicator()
-        QTimer.singleShot(0, self, self._sync_all_notes_off_width)
         self._sync_tutorial_overlay()
         self._sync_keybind_overlay()
         self._position_effects_overlays()
@@ -2013,7 +2029,9 @@ class MainWindow(QMainWindow):
         self._populate_combo(self.preset_combo, options, selected=selected, default_index=0)
         for index in range(self.preset_combo.count()):
             bank, preset = self.preset_combo.itemData(index, role=Qt.UserRole)
-            self.preset_combo.setItemData(index, f"Bank {bank}, program {preset}", Qt.ToolTipRole)
+            address = f"Bank {bank}, preset {preset}"
+            if address not in self.preset_combo.itemText(index):
+                self.preset_combo.setItemData(index, f"MIDI bank {bank}, preset {preset}", Qt.ToolTipRole)
 
     def _on_midi_input_index_changed(self, index: int) -> None:
         if index < 0:
@@ -2035,10 +2053,7 @@ class MainWindow(QMainWindow):
             return
         self._pending_midi_input_devices = None
         items, selected = pending
-        current_data = self.midi_input_combo.currentData(Qt.UserRole)
-        current = str(current_data).strip() if isinstance(current_data, str) else ""
-        preferred = current if (not current or current in items) else selected
-        self._set_midi_input_devices_now(items, preferred)
+        self._set_midi_input_devices_now(items, selected)
 
     def _on_volume_value_changed(self, value: int) -> None:
         self.volume_value.setText(f"{value}%")
@@ -2108,6 +2123,8 @@ class MainWindow(QMainWindow):
         with self._transient_dialog(dialog):
             dialog.setOption(QColorDialog.DontUseNativeDialog, True)
             dialog.setWindowTitle("Choose key color")
+            dialog.setStyleSheet(self._message_box_stylesheet())
+            self._apply_windows_title_bar_theme(dialog)
             apply_dialog_button_cursors_util(dialog)
             accepted = dialog.exec() == QDialog.Accepted
             if not accepted:
@@ -2147,10 +2164,15 @@ class MainWindow(QMainWindow):
             self.resetKeyColorsRequested.emit()
 
     def _message_box_stylesheet(self) -> str:
-        return message_box_stylesheet_util(self.theme)
+        return message_box_stylesheet_util(self.theme, self._ui_scale)
 
 
-    def _show_themed_message(
+    def _show_themed_message(self, **options) -> QMessageBox.StandardButton:
+        with self.themed_message(**options) as dialog:
+            return QMessageBox.StandardButton(dialog.exec())
+
+    @contextmanager
+    def themed_message(
         self,
         *,
         icon: QMessageBox.Icon,
@@ -2158,7 +2180,7 @@ class MainWindow(QMainWindow):
         text: str,
         buttons: QMessageBox.StandardButtons = QMessageBox.Ok,
         default_button: QMessageBox.StandardButton | None = None,
-    ) -> QMessageBox.StandardButton:
+    ):
         dialog = QMessageBox(self)
         with self._transient_dialog(dialog):
             dialog.setOption(QMessageBox.DontUseNativeDialog, True)
@@ -2175,8 +2197,7 @@ class MainWindow(QMainWindow):
             dialog.setStyleSheet(self._message_box_stylesheet())
             apply_dialog_button_cursors_util(dialog)
             self._apply_windows_title_bar_theme(dialog)
-            result = QMessageBox.StandardButton(dialog.exec())
-            return result
+            yield dialog
 
     @contextmanager
     def _transient_dialog(self, dialog):
@@ -2186,18 +2207,7 @@ class MainWindow(QMainWindow):
             if isValid(dialog):
                 dialog.deleteLater()
             if isValid(self):
-                self._restore_cursor_state_after_modal()
-
-    def _reset_cursor_state_after_modal(self) -> None:
-        clear_override_cursors_util()
-        self.setCursor(Qt.ArrowCursor)
-        self.unsetCursor()
-        self._set_interaction_cursors()
-
-    def _restore_cursor_state_after_modal_deferred(self) -> None:
-        if isValid(self):
-            self._reset_cursor_state_after_modal()
-            self._restore_piano_focus_after_mouse()
+                self._restore_focus_after_modal()
 
     def _restore_piano_focus_after_mouse(self) -> None:
         if (not self.isVisible() or self._tutorial_mode or self._keybind_edit_active
@@ -2205,14 +2215,15 @@ class MainWindow(QMainWindow):
                 or QApplication.activePopupWidget() is not None):
             return
         focus = QApplication.focusWidget()
-        if focus is not None and (focus.window() is not self
-                                 or isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit))):
+        if focus is not None and focus.window() is not self:
+            return
+        if isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit)) and (
+                focus is not self.sheets.editor or self.sheets.editing):
             return
         self.piano_widget.setFocus(Qt.MouseFocusReason)
 
-    def _restore_cursor_state_after_modal(self) -> None:
-        self._reset_cursor_state_after_modal()
-        QTimer.singleShot(0, self, self._restore_cursor_state_after_modal_deferred)
+    def _restore_focus_after_modal(self) -> None:
+        QTimer.singleShot(0, self, self._restore_piano_focus_after_mouse)
 
     def show_info(self, title: str, text: str) -> None:
         self._show_themed_message(
@@ -2239,14 +2250,16 @@ class MainWindow(QMainWindow):
         )
         return response == QMessageBox.Yes
 
-    def set_audio_loading(self, name: str) -> None:
-        self.instrument_label.setText('Loading...' if name else 'Instrument')
-        self.instrument_label.setToolTip(f'Loading {name}' if name else '')
+    def set_audio_loading(self, name: str, *, waiting: bool = False) -> None:
+        if waiting:
+            self.instrument_label.setText('No output')
+            self.instrument_label.setToolTip('Audio will resume when a Windows output device is available.')
+        else:
+            self.instrument_label.setText('Instrument')
+            self.instrument_label.setToolTip(f'Loading {name}' if name else '')
         for control in (self.bank_combo, self.preset_combo, self.family_combo):
-            control.set_loading(bool(name))
-            control.setEnabled(not bool(name))
-        self._refresh_scaled_layout_metrics()
-        self.refresh_fixed_size()
+            control.set_loading(bool(name) and not waiting)
+            control.setEnabled(not name and not waiting)
 
     def ask_audio_retry(self, detail: str) -> bool:
         response = self._show_themed_message(icon=QMessageBox.Warning, title='Audio Unavailable',
@@ -2404,8 +2417,6 @@ class MainWindow(QMainWindow):
         self.bank_label.setBuddy(self.family_combo if family_browsing else self.bank_combo)
         self.bank_combo.setVisible(not family_browsing)
         self.family_combo.setVisible(family_browsing)
-        self.preset_combo.setMinimumWidth(self._sp(220 if family_browsing else
-                                                 220 if piano_bank else 160 if self.preset_combo._loading else 80))
         if family_browsing:
             self._family_entries = default_family_catalog(family_programs, family_names or {})
             self._selected_program = int(selected_bank), int(selected_preset)
@@ -2417,11 +2428,8 @@ class MainWindow(QMainWindow):
                                  selected=requested_family, default_index=0)
             options = family_preset_options(self._family_entries, self.family_combo.currentData(Qt.UserRole))
             self._populate_family_presets(options, self._selected_program)
-            if not previous_browsing:
-                self.refresh_fixed_size()
             return
         self._family_entries = []
-        self.bank_combo.setMinimumWidth(self._sp(160 if piano_bank or self.bank_combo._loading else 80))
         bank_names = None
         if piano_bank == "Pianos":
             bank_names = {0: f"Pianos ({len(set(presets))})"}
@@ -2442,8 +2450,6 @@ class MainWindow(QMainWindow):
             selected=int(selected_preset),
             default_index=0,
         )
-        if previous_browsing:
-            self.refresh_fixed_size()
 
     def set_midi_input_devices(self, items: list[str], selected: str) -> None:
         normalized_items = [str(item).strip() for item in items if str(item).strip()]
@@ -2454,6 +2460,14 @@ class MainWindow(QMainWindow):
             return
         self._pending_midi_input_devices = None
         self._set_midi_input_devices_now(normalized_items, normalized_selected)
+
+    def remove_midi_input_device(self, device: str) -> None:
+        if self._pending_midi_input_devices is not None:
+            items, _ = self._pending_midi_input_devices
+        else:
+            combo = self.midi_input_combo
+            items = [combo.itemData(index) for index in range(combo.count())]
+        self.set_midi_input_devices([name for name in items if name and name != device], "")
 
     def _set_midi_input_devices_now(self, items: list[str], selected: str) -> None:
         self._populate_combo(
@@ -2516,9 +2530,7 @@ class MainWindow(QMainWindow):
         self._set_slider_and_label(self.sustain_fade_slider, self.sustain_fade_value, clamped, f"{clamped}%")
 
     def set_hold_space_sustain_mode(self, enabled: bool) -> None:
-        self.hold_space_sustain_checkbox.blockSignals(True)
-        self.hold_space_sustain_checkbox.setChecked(bool(enabled))
-        self.hold_space_sustain_checkbox.blockSignals(False)
+        self.sustain_mode_group.button(int(bool(enabled))).setChecked(True)
 
     def set_label_visibility(self, show_key_labels: bool, show_note_labels: bool) -> None:
         self.show_key_labels_checkbox.blockSignals(True)
@@ -2529,25 +2541,27 @@ class MainWindow(QMainWindow):
         self.show_note_labels_checkbox.blockSignals(False)
 
     def set_keybind_edit_mode(self, active: bool, status_text: str = "") -> None:
+        if active and not status_text:
+            status_text = (
+                "Click a piano key, then press the keys or mouse button to use. "
+                "Delete clears it. Ctrl+Z undoes a change."
+            )
+        layout_changed = active != self._keybind_edit_active or status_text != self.keybind_hint_label.text()
         self._keybind_edit_active = bool(active)
         self.change_keybinds_button.setVisible(not self._keybind_edit_active)
         self.save_keybinds_button.setVisible(self._keybind_edit_active)
         self.save_keybinds_button.setEnabled(self._keybind_edit_active)
         self.discard_keybinds_button.setVisible(self._keybind_edit_active)
         self.discard_keybinds_button.setEnabled(self._keybind_edit_active)
+        self.keybind_hint_label.setText(status_text)
+        self.keybind_hint_label.setVisible(bool(status_text))
+        if layout_changed:
+            self._schedule_layout_refresh()
         if self._keybind_edit_active:
-            self.keybind_hint_label.setText(
-                status_text
-                or "Select a piano key, then press a keyboard or mouse combination to assign it. Delete clears its binding. Ctrl+Z undoes the last change. Choose Save or Discard when finished."
-            )
             self._sync_keybind_overlay()
             self._keybind_overlay.show()
             self._keybind_overlay.raise_()
         else:
-            self.keybind_hint_label.setText(
-                status_text
-                or "Customize keyboard and mouse bindings. Key labels follow your Windows keyboard layout."
-            )
             self._keybind_overlay.hide()
 
     def set_theme_mode(self, mode: str) -> None:
@@ -2623,11 +2637,8 @@ class MainWindow(QMainWindow):
         return "#111111" if luminance > 0.54 else "#F5F5F5"
 
     def _build_key_color_button_style(self, background: str, text_color: str) -> str:
-        return (
-            f"background: {background}; color: {text_color}; border: 1px solid {self.theme.border}; "
-            f"border-radius: 6px; padding: {self._sp(4)}px {self._sp(10)}px; "
-            f"font: 600 {self._sp(10)}pt 'Segoe UI'; min-height: {self._sp(26)}px;"
-        )
+        return f"background: {background}; color: {text_color};"
+
     def _refresh_key_color_buttons(self) -> None:
         mapping = {
             "white_key": self.white_key_color_button,
@@ -2637,9 +2648,9 @@ class MainWindow(QMainWindow):
         }
         labels = {
             "white_key": "White",
-            "white_key_pressed": "White Pressed",
+            "white_key_pressed": "White pressed",
             "black_key": "Black",
-            "black_key_pressed": "Black Pressed",
+            "black_key_pressed": "Black pressed",
         }
         fallback = {
             "white_key": self.theme.white_key,
@@ -2651,8 +2662,9 @@ class MainWindow(QMainWindow):
             color = (self._key_color_values.get(key) or fallback[key]).upper()
             text_color = self._readable_text_color(color)
             label = labels.get(key, "Color")
-            button.setText(f"{label} {color}")
-            button.setToolTip(f"Current color: {color}")
+            button.setText(label)
+            button.setToolTip(color)
+            button.setAccessibleDescription(color)
             button.setStyleSheet(self._build_key_color_button_style(color, text_color))
 
     def set_key_color(self, target: str, color: str) -> None:
@@ -2661,23 +2673,15 @@ class MainWindow(QMainWindow):
         self._key_color_values[target] = color
         self._refresh_key_color_buttons()
 
-    def _update_panel_divider_visibility(self) -> None:
-        self.panel_divider.setVisible(self._settings_visible and self._controls_visible)
-
     def _sync_drawer_visibility(self) -> None:
         self._settings_visible = self._drawer_state.settings_visible
         self._controls_visible = self._drawer_state.controls_visible
-        self.settings_scroll.setVisible(self._settings_visible)
+        self.settings_panel.setVisible(self._settings_visible)
         self.controls_scroll.setVisible(self._controls_visible)
         self.settings_toggle_button.setChecked(self._settings_visible)
-        self.settings_toggle_button.setToolTip("Hide settings" if self._settings_visible else "Show settings")
         self.controls_toggle_button.setChecked(self._controls_visible)
-        self.controls_toggle_button.setToolTip("Hide controls" if self._controls_visible else "Show controls")
         if self._effects_layout_active:
-            self.panel_divider.setVisible(False)
             self._position_effects_overlays()
-        else:
-            self._update_panel_divider_visibility()
         self._sync_keybind_overlay()
         self._schedule_layout_refresh()
 
@@ -2693,7 +2697,6 @@ class MainWindow(QMainWindow):
         self._stats_visible = bool(visible)
         self.stats_bar.setVisible(self._stats_visible)
         self.stats_toggle_button.setChecked(self._stats_visible)
-        self.stats_toggle_button.setToolTip("Hide stats" if self._stats_visible else "Show stats")
         self._position_effects_overlays()
         self._schedule_layout_refresh()
 
@@ -2714,19 +2717,34 @@ class MainWindow(QMainWindow):
             "controls_midi": self.midi_input_combo,
             "controls_recording": self.recording_toggle_button,
             "controls_all_notes_off": self.all_notes_off_button,
+            "sheets_toggle": self.sheets_button,
+            "sheets_open": self.sheets.files,
+            "sheets_view": self.sheets.view,
+            "sheets_resize": self.sheets.grip,
+            "sheets_scroll": self.sheets.scroll,
             "sound_section": self.sound_card,
             "sound_velocity": self.velocity_slider,
             "keyboard_section": self.keyboard_card,
+            "keyboard_88": self.mode_88_btn,
             "keyboard_keybinds": self.keybind_row_widget,
             "interface_section": self.interface_card,
+            "general_section": self.general_page,
+            "sheet_drafts": self.sheet_autosave,
             "controls_section": self.controls_card,
             "reset_defaults": self.reset_defaults_button,
         }
 
+    def _select_settings_page(self, index: int) -> None:
+        self.settings_categories.button(index).setChecked(True)
+        self.settings_pages.setCurrentIndex(index)
+
     def ensure_settings_target_visible(self, target: QWidget) -> None:
-        if not is_descendant_of(target, self.settings_scroll):
+        for index in range(self.settings_pages.count()):
+            if is_descendant_of(target, self.settings_pages.widget(index)):
+                self._select_settings_page(index)
+                break
+        else:
             return
-        self.settings_scroll.ensureWidgetVisible(target, 0, self._sp(18))
         self._sync_tutorial_overlay()
         self._sync_keybind_overlay()
 
@@ -2737,6 +2755,24 @@ class MainWindow(QMainWindow):
         self._sync_tutorial_overlay()
 
     def set_tutorial_mode(self, active: bool) -> None:
+        if active and not self._tutorial_mode:
+            self._pre_tutorial_settings_page = self.settings_pages.currentIndex()
+            self._pre_tutorial_sheets = self.sheets_button.isChecked()
+            self._pre_tutorial_scale = self._ui_scale
+            self._pre_tutorial_position = self.pos() if not self.isFullScreen() else None
+            if self._pre_tutorial_scroll is None:
+                view = self.sheets.view
+                self._pre_tutorial_scroll = (view.horizontalScrollBar().value(), view.verticalScrollBar().value())
+            self.sheets.stop_scroll()
+        elif self._tutorial_mode and not active:
+            self._select_settings_page(self._pre_tutorial_settings_page)
+            self.sheets_button.setChecked(self._pre_tutorial_sheets)
+            self.set_ui_scale(self._pre_tutorial_scale)
+            self.refresh_fixed_size()
+            position = self._pre_tutorial_position
+            if position is not None and self.is_window_position_fully_visible(position.x(), position.y()):
+                self.move(position)
+            self._restore_sheet_scroll()
         self._tutorial_mode = bool(active)
         overlay = getattr(self, "_tutorial_overlay", None)
         if overlay is None:
@@ -2749,6 +2785,22 @@ class MainWindow(QMainWindow):
         else:
             self._tutorial_target_widget = None
             overlay.hide()
+
+    def show_tutorial_target(self, target: QWidget | None) -> None:
+        settings = is_descendant_of(target, self.settings_panel)
+        controls = is_descendant_of(target, self.controls_scroll)
+        stats = target is self.stats_bar
+        if settings != self._settings_visible:
+            self.set_settings_visible(settings)
+        if controls != self._controls_visible:
+            self.set_controls_visible(controls)
+        if stats != self._stats_visible:
+            self.set_stats_visible(stats)
+        self.sheets_button.setChecked(is_descendant_of(target, self.sheets))
+        if settings:
+            self.ensure_settings_target_visible(target)
+        if controls:
+            self.ensure_controls_target_visible(target)
 
     def update_tutorial_step(
         self,

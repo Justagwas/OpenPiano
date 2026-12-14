@@ -69,6 +69,15 @@ def build_footer_icon(name: str, color: str, size: int, *, checked_color: str | 
                 painter.drawLine(QPointF(3, y), QPointF(21, y))
                 painter.setBrush(QColor(ink))
                 painter.drawEllipse(QPointF(knob_x, y), 2.3, 2.3)
+        elif name == "sheets":
+            for edge in (2.5, 21.5):
+                middle = (12 + edge) / 2
+                path.moveTo(12, 6)
+                path.quadTo(middle, 3, edge, 4)
+                path.lineTo(edge, 17)
+                path.quadTo(middle, 16, 12, 19.5)
+                path.closeSubpath()
+            painter.drawPath(path)
         elif name == "stats":
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(ink))
@@ -96,7 +105,7 @@ def build_footer_icon(name: str, color: str, size: int, *, checked_color: str | 
 
 
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
+    QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
 )
 
 
@@ -142,22 +151,9 @@ class FooterButton(QPushButton):
 def describe_footer_button(button, name, description):
     button.setAccessibleName(name)
     button.setAccessibleDescription(description)
-    button.setToolTip(description)
+    if not button.text():
+        button.setToolTip(name)
     button.setCursor(Qt.PointingHandCursor)
-
-
-def add_version_to_header(card, layout, version):
-    header = layout.itemAt(0).widget()
-    layout.removeWidget(header)
-    row = QHBoxLayout()
-    row.addWidget(header)
-    row.addStretch(1)
-    label = QLabel(f'v{version}', card)
-    label.setObjectName('settingsCardTitle')
-    label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    row.addWidget(label)
-    layout.insertLayout(0, row)
-    return label
 
 
 def build_footer_stylesheet(theme, scale, mode, *, frame_name='appFooter'):

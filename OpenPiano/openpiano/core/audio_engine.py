@@ -769,6 +769,11 @@ class FluidSynthAudioEngine:
                 empty_bank_run += 1
             if found_any and bank >= max(preferred_bank, 127) and empty_bank_run >= 64:
                 break
+        if bank < 128:
+            presets, preset_names = self._discover_bank_presets(sfid, 128)
+            if presets:
+                available[128] = presets
+                names[128] = preset_names
         return self._normalize_discovered_programs(available, names)
 
     @staticmethod

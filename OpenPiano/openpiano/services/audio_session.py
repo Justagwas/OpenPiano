@@ -8,6 +8,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, Signal
 
 from openpiano.core.audio_engine import FluidSynthAudioEngine
+from openpiano.core.native_audio import AudioEndpointWatch
 
 
 _cleanup_quarantine = []
@@ -48,6 +49,7 @@ class AudioSession(QObject):
         super().__init__(parent)
         self._factory = factory
         self._current = current
+        self._endpoint_watch = AudioEndpointWatch()
         self._condition = threading.Condition()
         self._serial = 0
         self._pending = None
@@ -60,6 +62,9 @@ class AudioSession(QObject):
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._run, name='OpenPiano audio preparation', daemon=False)
         self._thread.start()
+
+    def output_changed(self) -> bool:
+        return self._endpoint_watch.changed()
 
     def request(self, instrument_id, path, bank, preset, volume, *, persist=False, startup=False, retry=False):
         with self._condition:
@@ -187,6 +192,7 @@ class AudioSession(QObject):
                     cancel = self._cancel = threading.Event()
                 try:
                     if request.retry:
+                        self._endpoint_watch.arm()
                         self._current.restart_output()
                         result = AudioPreparation(request, self._current)
                         self._emit(self.activated, result)
@@ -232,6 +238,7 @@ class AudioSession(QObject):
                 self._condition.wait_for(lambda: self._closing)
         finally:
             try:
+                self._endpoint_watch.close()
                 for engine in (candidate, self._current):
                     try:
                         self._dispose(engine)
